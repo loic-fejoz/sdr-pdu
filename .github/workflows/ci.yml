@@ -207,3 +207,12 @@ jobs:
       with:
         files: release-assets/*
         generate_release_notes: true
+
+  deploy-pages:
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml

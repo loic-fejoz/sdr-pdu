@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self';">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>sdr-pdu — Software Defined Radio PDU Tools</title>
+  <meta name="description" content="Minimalist utilities for sending and receiving Protocol Data Units (PDUs) over SDRs and ESP32 ESP-NOW TNCs.">
+  <link rel="stylesheet" href="./css/main.css">
+</head>
+
+<body>
+  <header class="site-header">
+    <a class="site-title" href="./">sdr-pdu</a>
+    <p class="site-subtitle">Software Defined Radio — Protocol Data Unit Tools</p>
+    <nav class="site-nav" aria-label="Main navigation">
+      <a class="active" href="./">Downloads</a>
+      <a href="./flash.html">ESP32 Flasher</a>
+      <a href="https://github.com/loic-fejoz/sdr-pdu">GitHub</a>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <h1>Downloads</h1>
+    <p>
+      <strong>sdr-pdu</strong> is a collection of Rust utilities for sending and receiving raw
+      Protocol Data Units (PDUs) over SDRs and 2.4&nbsp;GHz ESP-NOW transceivers for amateur radio
+      and satellite operations.
+    </p>
+
+    <div class="actions">
+      <a class="btn btn-primary" href="https://github.com/loic-fejoz/sdr-pdu/releases/latest">Download Latest Release</a>
+      <a class="btn btn-primary" href="./flash.html">Flash ESP32 Online</a>
+    </div>
+    <p class="secondary-links">
+      Browse <a href="https://github.com/loic-fejoz/sdr-pdu/releases">all releases &amp; SHA256SUMS.txt</a>
+      on GitHub, or read the <a href="https://github.com/loic-fejoz/sdr-pdu#readme">project README</a>.
+    </p>
+
+    <h2>Included Tools</h2>
+    <ul class="tool-list">
+      <li>
+        <strong>hackrf-pdu-tx</strong> — Async 2-FSK KISS and CAT transmitter for HackRF One.
+        <span class="tool-platforms">Prebuilt binaries: linux-amd64, linux-arm64, windows-amd64, macos-universal</span>
+      </li>
+      <li>
+        <strong>pluto-pdu-tx</strong> — KISS and CAT (Doppler control) 2-FSK gateway for PlutoSDR.
+        <span class="tool-platforms">Prebuilt binary: linux-armhf</span>
+      </li>
+      <li>
+        <strong>esp-pdu-tnc</strong> — Host TCP/WebSocket KISS + CAT server bridging to ESP32 / ESP32-S3 ESP-NOW TNCs
+        (paired with <code>esp-pdu-firmware</code>, available in the <a href="./flash.html">ESP32 Web Flasher</a>).
+        <span class="tool-platforms">Prebuilt binaries: linux-amd64, linux-arm64, windows-amd64, macos-universal</span>
+      </li>
+      <li>
+        <strong>pdu-proxy</strong> &amp; <strong>js-client</strong> — TCP-to-TCP/WebSocket KISS proxy
+        (<code>pdu-proxy</code>) and its companion JavaScript WebSocket client library
+        (<a href="https://github.com/loic-fejoz/sdr-pdu/tree/main/js-client"><code>js-client</code></a>).
+        <span class="tool-platforms">Prebuilt binaries for pdu-proxy: linux-amd64, linux-arm64, windows-amd64, macos-universal</span>
+      </li>
+    </ul>
+
+    <footer class="site-footer">
+      <span>
+        <a href="https://github.com/loic-fejoz/sdr-pdu">loic-fejoz/sdr-pdu</a>
+        &middot; MIT or Apache-2.0
+      </span>
+      <span>
+        <a href="https://w.fejoz.net/">w.fejoz.net</a>
+      </span>
+    </footer>
+  </main>
+</body>
+
+</html>

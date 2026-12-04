@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>ESP32 Web Flasher — sdr-pdu</title>
+  <meta name="description" content="Flash esp-pdu-firmware onto ESP32 or ESP32-S3 boards directly from your browser using Web Serial.">
+  <link rel="stylesheet" href="./css/main.css">
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <script type="module" src="./js/flash.js"></script>
+</head>
+
+<body>
+  <header class="site-header">
+    <a class="site-title" href="./">sdr-pdu</a>
+    <p class="site-subtitle">Software Defined Radio — Protocol Data Unit Tools</p>
+    <nav class="site-nav" aria-label="Main navigation">
+      <a href="./">Downloads</a>
+      <a class="active" href="./flash.html">ESP32 Flasher</a>
+      <a href="https://github.com/loic-fejoz/sdr-pdu">GitHub</a>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <h1>ESP32 / ESP32-S3 Web Flasher</h1>
+    <p>
+      Flash <code>esp-pdu-firmware</code> directly from your browser via Web Serial.
+      The connected chip (<strong>ESP32</strong> or <strong>ESP32-S3</strong>) is detected automatically.
+    </p>
+
+    <section class="flash-box" aria-label="Firmware selector and flasher">
+      <div class="field-row">
+        <label for="version-select">Firmware version:</label>
+        <select id="version-select" disabled>
+          <option>Loading versions…</option>
+        </select>
+      </div>
+
+      <p id="version-meta" class="meta"></p>
+      <p id="flash-status" class="notice" hidden></p>
+
+      <esp-web-install-button id="install-button" hidden>
+        <button slot="activate" class="btn btn-primary" type="button">Connect &amp; Flash</button>
+        <span slot="unsupported" class="notice notice-warn">
+          Your browser does not support Web Serial. Please use Chrome, Edge, or Opera on desktop.
+        </span>
+        <span slot="not-allowed" class="notice notice-warn">
+          Web Serial requires HTTPS (or localhost).
+        </span>
+      </esp-web-install-button>
+    </section>
+
+    <h2>Quick Start</h2>
+    <ol class="steps">
+      <li>
+        Connect your <strong>ESP32</strong> (<code>ESP-WROOM-32</code>) or
+        <strong>ESP32-S3</strong> (<code>Heltec WiFi Kit 32 V3.1</code>) using a data-capable USB cable.
+      </li>
+      <li>
+        Select a release version above and click <strong>Connect &amp; Flash</strong>
+        (if flashing does not start, hold the board's <code>BOOT</code> button while connecting).
+      </li>
+      <li>
+        Download and run <code>esp-pdu-tnc</code> from the <a href="./">Downloads</a> page to expose
+        TCP/WebSocket KISS and CAT servers over the USB serial port.
+      </li>
+    </ol>
+    <p>
+      For hardware notes, USB drivers, build instructions, and CLI usage, see
+      <a href="https://github.com/loic-fejoz/sdr-pdu/blob/main/esp-pdu-tnc/README.md"><code>esp-pdu-tnc/README.md</code></a>
+      on GitHub.
+    </p>
+
+    <footer class="site-footer">
+      <span>
+        <a href="https://github.com/loic-fejoz/sdr-pdu">loic-fejoz/sdr-pdu</a>
+        &middot; MIT or Apache-2.0
+      </span>
+      <span>
+        <a href="https://w.fejoz.net/">w.fejoz.net</a>
+      </span>
+    </footer>
+  </main>
+</body>
+
+</html>
