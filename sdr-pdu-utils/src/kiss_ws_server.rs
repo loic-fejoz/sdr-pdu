@@ -1,4 +1,5 @@
 use crate::kiss::KissDecoder;
+use anyhow::Context;
 use bytes::BytesMut;
 use futures::StreamExt;
 use tokio::net::TcpListener;
@@ -18,7 +19,9 @@ impl KissWsServer {
     }
 
     pub async fn run(&self, addr: &str) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind KISS WebSocket server on {}", addr))?;
         info!("KISS WebSocket server listening on ws://{}", addr);
 
         loop {

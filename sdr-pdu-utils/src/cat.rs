@@ -1,3 +1,4 @@
+use anyhow::Context;
 use futures::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
@@ -32,7 +33,9 @@ impl CatServer {
     }
 
     pub async fn run(&self, addr: &str) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind CAT server on {}", addr))?;
         info!("CAT server listening on {}", addr);
 
         loop {

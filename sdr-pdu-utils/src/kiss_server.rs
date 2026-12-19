@@ -1,4 +1,5 @@
 use crate::kiss::KissDecoder;
+use anyhow::Context;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -15,7 +16,9 @@ impl KissServer {
     }
 
     pub async fn run(&self, addr: &str) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind KISS server on {}", addr))?;
         info!("KISS server listening on {}", addr);
 
         loop {

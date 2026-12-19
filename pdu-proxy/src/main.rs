@@ -1,3 +1,4 @@
+use anyhow::Context;
 use axum::{
     Router,
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
@@ -248,7 +249,9 @@ async fn main() -> anyhow::Result<()> {
         router = router.fallback_service(ServeDir::new(dir));
     }
 
-    let listener = TcpListener::bind(&ws_listen_addr).await?;
+    let listener = TcpListener::bind(&ws_listen_addr)
+        .await
+        .with_context(|| format!("Failed to bind WebSocket/HTTP server on {}", ws_listen_addr))?;
     info!("WebSocket/HTTP server listening on {}", ws_listen_addr);
 
     axum::serve(listener, router).await?;
