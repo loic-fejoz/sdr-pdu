@@ -20,35 +20,105 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# Deterministic order for esp-web-tools manifest builds
-BASE_FIRMWARE_ASSETS: list[tuple[str, str]] = [
-    ("esp-pdu-firmware-esp32.bin", "ESP32"),
-    ("esp-pdu-firmware-esp32s3.bin", "ESP32-S3"),
+# Deterministic board and firmware variant order matching .github/workflows/ci.yml.
+# Each concrete firmware binary gets its own single-chip esp-web-tools manifest so
+# the flasher refuses to write an image onto a mismatched ESP32 chip.
+BOARD_SPECS: list[dict] = [
+    {
+        "id": "esp32",
+        "chip": "ESP32",
+        "label": "ESP32 (ESP-WROOM-32) — 2.4 GHz",
+        "variants": [
+            {
+                "id": "2g",
+                "asset": "esp-pdu-firmware-esp32.bin",
+                "manifest": "manifest-esp32.json",
+                "manifest_name": "esp-pdu-firmware (ESP32, 2.4 GHz)",
+                "label": "2.4 GHz (USB KISS)",
+                "summary": "2.4 GHz (ch 1–6, 2412–2437 MHz) · USB KISS · FR default",
+                "band": "2g",
+                "ble": False,
+            }
+        ],
+    },
+    {
+        "id": "esp32s3",
+        "chip": "ESP32-S3",
+        "label": "ESP32-S3 (Heltec WiFi Kit 32 V3.1) — 2.4 GHz",
+        "variants": [
+            {
+                "id": "2g",
+                "asset": "esp-pdu-firmware-esp32s3.bin",
+                "manifest": "manifest-esp32s3.json",
+                "manifest_name": "esp-pdu-firmware (ESP32-S3, 2.4 GHz)",
+                "label": "2.4 GHz (USB KISS)",
+                "summary": "2.4 GHz (ch 1–6, 2412–2437 MHz) · USB KISS · FR default",
+                "band": "2g",
+                "ble": False,
+            }
+        ],
+    },
+    {
+        "id": "esp32c5",
+        "chip": "ESP32-C5",
+        "label": "ESP32-C5",
+        "variants": [
+            {
+                "id": "5g-ble",
+                "asset": "esp-pdu-firmware-esp32c5-5g-ble.bin",
+                "manifest": "manifest-esp32c5-5g-ble.json",
+                "manifest_name": "esp-pdu-firmware (ESP32-C5, 5.6 GHz + BLE KISS)",
+                "label": "5.6 GHz + BLE KISS (Mobilinkd / NUS)",
+                "summary": "5.6 GHz non-DFS (ch 149–165, 5745–5825 MHz) · USB + BLE KISS (Mobilinkd / NUS) · FR default",
+                "band": "5g",
+                "ble": True,
+            },
+            {
+                "id": "5g",
+                "asset": "esp-pdu-firmware-esp32c5-5g.bin",
+                "manifest": "manifest-esp32c5-5g.json",
+                "manifest_name": "esp-pdu-firmware (ESP32-C5, 5.6 GHz)",
+                "label": "5.6 GHz (USB KISS only)",
+                "summary": "5.6 GHz non-DFS (ch 149–165, 5745–5825 MHz) · USB KISS · FR default",
+                "band": "5g",
+                "ble": False,
+            },
+            {
+                "id": "2g-ble",
+                "asset": "esp-pdu-firmware-esp32c5-2g-ble.bin",
+                "manifest": "manifest-esp32c5-2g-ble.json",
+                "manifest_name": "esp-pdu-firmware (ESP32-C5, 2.4 GHz + BLE KISS)",
+                "label": "2.4 GHz + BLE KISS (Mobilinkd / NUS)",
+                "summary": "2.4 GHz (ch 1–6, 2412–2437 MHz) · USB + BLE KISS (Mobilinkd / NUS) · FR default",
+                "band": "2g",
+                "ble": True,
+            },
+            {
+                "id": "2g",
+                "asset": "esp-pdu-firmware-esp32c5-2g.bin",
+                "manifest": "manifest-esp32c5-2g.json",
+                "manifest_name": "esp-pdu-firmware (ESP32-C5, 2.4 GHz)",
+                "label": "2.4 GHz (USB KISS only)",
+                "summary": "2.4 GHz (ch 1–6, 2412–2437 MHz) · USB KISS · FR default",
+                "band": "2g",
+                "ble": False,
+            },
+        ],
+    },
 ]
 
-# ESP32-C5 variants (default first), matching .github/workflows/ci.yml artifact names
-ESP32C5_VARIANTS: list[tuple[str, str, str]] = [
-    (
-        "5g-ble",
-        "esp-pdu-firmware-esp32c5-5g-ble.bin",
-        "5.6 GHz (ch 149-165) + BLE KISS (Mobilinkd & NUS)",
-    ),
-    (
-        "5g",
-        "esp-pdu-firmware-esp32c5-5g.bin",
-        "5.6 GHz (ch 149-165, USB KISS only)",
-    ),
-    (
-        "2g-ble",
-        "esp-pdu-firmware-esp32c5-2g-ble.bin",
-        "2.4 GHz (ch 1-6) + BLE KISS (Mobilinkd & NUS)",
-    ),
-    (
-        "2g",
-        "esp-pdu-firmware-esp32c5-2g.bin",
-        "2.4 GHz (ch 1-6, USB KISS only)",
-    ),
-]
+
+def format_board_label(board_spec: dict, matched_variants: list[dict]) -> str:
+    if board_spec["id"] != "esp32c5":
+        return board_spec["label"]
+    bands = {v["band"] for v in matched_variants}
+    if bands == {"2g", "5g"}:
+        return "ESP32-C5 — 2.4 / 5.6 GHz"
+    if bands == {"5g"}:
+        return "ESP32-C5 — 5.6 GHz"
+    if bands == {"2g"}:
+        return "ESP32-C5 — 2.4 GHz"
+    return board_spec["label"]
 
 
 def github_headers() -> dict[str, str]:
@@ -136,87 +206,85 @@ def build_site(
                 if isinstance(a, dict) and a.get("name")
             }
 
-            matched_base: list[tuple[str, str, str]] = []
-            for asset_name, chip_family in BASE_FIRMWARE_ASSETS:
-                asset = assets_by_name.get(asset_name)
-                if asset and asset.get("browser_download_url"):
-                    matched_base.append((asset_name, chip_family, asset["browser_download_url"]))
-
-            matched_c5: list[tuple[str, str, str, str]] = []
-            for variant_id, asset_name, label in ESP32C5_VARIANTS:
-                asset = assets_by_name.get(asset_name)
-                if asset and asset.get("browser_download_url"):
-                    matched_c5.append((variant_id, asset_name, label, asset["browser_download_url"]))
-
-            if not matched_base and not matched_c5:
-                continue
-
+            boards: list[dict] = []
+            chips: list[str] = []
+            legacy_builds: list[dict] = []
             tag_dir = firmware_dir / tag
-            tag_dir.mkdir(parents=True, exist_ok=True)
 
-            base_builds = []
-            chips = []
-            for asset_name, chip_family, download_url in matched_base:
-                print(f"Downloading {tag}/{asset_name}...")
-                download_file(download_url, tag_dir / asset_name)
-                base_builds.append(
-                    {
+            for board_spec in BOARD_SPECS:
+                matched_variants: list[tuple[dict, str]] = []
+                for variant_spec in board_spec["variants"]:
+                    asset = assets_by_name.get(variant_spec["asset"])
+                    if asset and asset.get("browser_download_url"):
+                        matched_variants.append((variant_spec, asset["browser_download_url"]))
+
+                if not matched_variants:
+                    continue
+
+                tag_dir.mkdir(parents=True, exist_ok=True)
+                chip_family = board_spec["chip"]
+                board_variants: list[dict] = []
+                for variant_spec, download_url in matched_variants:
+                    asset_name = variant_spec["asset"]
+                    print(f"Downloading {tag}/{asset_name}...")
+                    download_file(download_url, tag_dir / asset_name)
+
+                    build_entry = {
                         "chipFamily": chip_family,
                         # ci.yml uses `espflash save-image --merge`, so offset is 0.
                         "parts": [{"path": asset_name, "offset": 0}],
                     }
-                )
-                chips.append(chip_family)
-
-            variants: list[dict[str, str]] = []
-            if not matched_c5:
-                manifest = {
-                    "name": "esp-pdu-firmware",
-                    "version": tag,
-                    "new_install_prompt_erase": True,
-                    "builds": base_builds,
-                }
-                (tag_dir / "manifest.json").write_text(
-                    json.dumps(manifest, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-            else:
-                default_manifest: dict | None = None
-                for variant_id, asset_name, label, download_url in matched_c5:
-                    print(f"Downloading {tag}/{asset_name}...")
-                    download_file(download_url, tag_dir / asset_name)
-                    variant_manifest = {
-                        "name": "esp-pdu-firmware",
+                    single_manifest = {
+                        "name": variant_spec["manifest_name"],
                         "version": tag,
                         "new_install_prompt_erase": True,
-                        "builds": base_builds
-                        + [
-                            {
-                                "chipFamily": "ESP32-C5",
-                                # ci.yml uses `espflash save-image --merge`, so offset is 0.
-                                "parts": [{"path": asset_name, "offset": 0}],
-                            }
-                        ],
+                        "builds": [build_entry],
                     }
-                    manifest_name = f"manifest-{variant_id}.json"
+                    manifest_name = variant_spec["manifest"]
                     (tag_dir / manifest_name).write_text(
-                        json.dumps(variant_manifest, indent=2) + "\n",
+                        json.dumps(single_manifest, indent=2) + "\n",
                         encoding="utf-8",
                     )
-                    if default_manifest is None:
-                        default_manifest = variant_manifest
-                    variants.append(
+                    if not board_variants:
+                        legacy_builds.append(build_entry)
+
+                    board_variants.append(
                         {
-                            "id": variant_id,
-                            "label": label,
+                            "id": variant_spec["id"],
+                            "label": variant_spec["label"],
+                            "summary": variant_spec["summary"],
+                            "band": variant_spec["band"],
+                            "ble": variant_spec["ble"],
                             "manifest": f"./firmware/{tag}/{manifest_name}",
                         }
                     )
-                (tag_dir / "manifest.json").write_text(
-                    json.dumps(default_manifest, indent=2) + "\n",
-                    encoding="utf-8",
+
+                boards.append(
+                    {
+                        "id": board_spec["id"],
+                        "chip": chip_family,
+                        "label": format_board_label(
+                            board_spec, [v for v, _ in matched_variants]
+                        ),
+                        "variants": board_variants,
+                    }
                 )
-                chips.append("ESP32-C5")
+                chips.append(chip_family)
+
+            if not boards:
+                continue
+
+            # Keep a combined manifest.json with the default build per chip for any direct links.
+            legacy_manifest = {
+                "name": "esp-pdu-firmware",
+                "version": tag,
+                "new_install_prompt_erase": True,
+                "builds": legacy_builds,
+            }
+            (tag_dir / "manifest.json").write_text(
+                json.dumps(legacy_manifest, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
             versions.append(
                 {
@@ -226,7 +294,7 @@ def build_site(
                     "html_url": release.get("html_url") or "",
                     "manifest": f"./firmware/{tag}/manifest.json",
                     "chips": chips,
-                    "variants": variants,
+                    "boards": boards,
                 }
             )
 

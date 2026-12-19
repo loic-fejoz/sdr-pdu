@@ -257,6 +257,7 @@ button.btn {
 
 .field-row label {
   font-weight: 400;
+  min-width: 6.5rem;
 }
 
 .field-row select {
@@ -268,11 +269,22 @@ button.btn {
   background-color: var(--bg-surface);
   color: var(--text-main);
   min-width: 190px;
+  max-width: 100%;
+}
+
+.build-summary {
+  font-size: 0.9rem;
+  color: var(--text-main);
+  margin: 12px 0 4px;
 }
 
 .meta {
   font-size: 0.9rem;
   color: var(--text-muted);
+  margin-bottom: 14px;
+}
+
+#antenna-warn {
   margin-bottom: 14px;
 }
 
@@ -319,6 +331,10 @@ button.btn {
 @media screen and (max-width: 600px) {
   .wrap {
     padding: 20px 18px;
+  }
+
+  .field-row label {
+    min-width: 0;
   }
 
   .site-nav {

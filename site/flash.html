@@ -24,33 +24,43 @@
   </header>
 
   <main class="wrap">
-    <h1>ESP32 / ESP32-S3 / ESP32-C5 Web Flasher</h1>
+    <h1>ESP32 Web Flasher</h1>
     <p>
-      Flash <code>esp-pdu-firmware</code> directly from your browser via Web Serial.
-      The connected chip (<strong>ESP32</strong>, <strong>ESP32-S3</strong>, or
-      <strong>ESP32-C5</strong>) is detected automatically. ESP32-C5 releases include
-      2.4&nbsp;GHz / 5.6&nbsp;GHz and concurrent Bluetooth LE KISS variants
-      (<strong>Mobilinkd</strong> &amp; Nordic UART Service).
+      Flash <code>esp-pdu-firmware</code> onto <strong>ESP32</strong>,
+      <strong>ESP32-S3</strong>, or <strong>ESP32-C5</strong> boards directly from
+      your browser via Web Serial. Select your release and board below; the flasher
+      verifies that the connected chip matches your selection before writing.
     </p>
 
     <section class="flash-box" aria-label="Firmware selector and flasher">
       <div class="field-row">
-        <label for="version-select">Firmware version:</label>
+        <label for="version-select">Version:</label>
         <select id="version-select" disabled>
           <option>Loading versions…</option>
         </select>
       </div>
 
+      <div id="board-row" class="field-row" hidden>
+        <label for="board-select">Board:</label>
+        <select id="board-select"></select>
+      </div>
+
       <div id="variant-row" class="field-row" hidden>
-        <label for="variant-select">ESP32-C5 variant:</label>
+        <label for="variant-select">Band &amp; BLE:</label>
         <select id="variant-select"></select>
       </div>
 
+      <p id="build-summary" class="build-summary" hidden></p>
       <p id="version-meta" class="meta"></p>
+
+      <p id="antenna-warn" class="notice notice-warn" hidden>
+        Attach a <strong>5&nbsp;GHz or dual-band antenna</strong> before transmitting on 5.6&nbsp;GHz builds.
+      </p>
+
       <p id="flash-status" class="notice" hidden></p>
 
       <esp-web-install-button id="install-button" hidden>
-        <button slot="activate" class="btn btn-primary" type="button">Connect &amp; Flash</button>
+        <button id="install-cta" slot="activate" class="btn btn-primary" type="button">Connect &amp; Flash</button>
         <span slot="unsupported" class="notice notice-warn">
           Your browser does not support Web Serial. Please use Chrome, Edge, or Opera on desktop.
         </span>
@@ -63,26 +73,25 @@
     <h2>Quick Start</h2>
     <ol class="steps">
       <li>
-        Connect your <strong>ESP32</strong> (<code>ESP-WROOM-32</code>),
-        <strong>ESP32-S3</strong> (<code>Heltec WiFi Kit 32 V3.1</code>), or
+        Connect your <strong>ESP32</strong> (ESP-WROOM-32),
+        <strong>ESP32-S3</strong> (Heltec WiFi Kit 32 V3.1), or
         <strong>ESP32-C5</strong> (dual-band 2.4&nbsp;GHz / 5.6&nbsp;GHz) using a data-capable USB cable.
-        Attach a <strong>5&nbsp;GHz or dual-band antenna</strong> before transmitting on 5.6&nbsp;GHz builds.
       </li>
       <li>
-        Select a release version (and an ESP32-C5 band / BLE variant when available) and click
+        Select the release version, your board (and band / Bluetooth option if applicable), and click
         <strong>Connect &amp; Flash</strong>
         (if flashing does not start, hold the board's <code>BOOT</code> button while connecting).
       </li>
       <li>
         Connect over USB using <code>esp-pdu-tnc</code> from the <a href="./">Downloads</a> page,
         or connect over Bluetooth LE directly from <strong>Mobilinkd</strong>-compatible KISS/APRS
-        apps (or Nordic UART Service clients) on <code>ble-kiss</code> builds.
+        apps (or Nordic UART Service clients) on Bluetooth LE KISS builds.
       </li>
     </ol>
     <p class="notice notice-warn">
       Firmware defaults to the French (<code>FR</code>) regulatory domain with
-      <code>band-2g</code> locked to channels <code>1–6</code> (2412–2437&nbsp;MHz) and
-      <code>band-5g</code> locked to the non-DFS subset <code>149, 153, 157, 161, 165</code>
+      2.4&nbsp;GHz builds locked to channels <code>1–6</code> (2412–2437&nbsp;MHz) and
+      5.6&nbsp;GHz builds locked to the non-DFS subset <code>149, 153, 157, 161, 165</code>
       (5745–5825&nbsp;MHz). Verify your national amateur license terms and antenna VSWR before transmitting.
     </p>
     <p>
