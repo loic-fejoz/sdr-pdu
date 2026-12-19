@@ -151,10 +151,13 @@ jobs:
     - uses: actions/checkout@v4
     - name: Install Nightly Rust
       uses: dtolnay/rust-toolchain@nightly
+      with:
+        targets: riscv32imac-unknown-none-elf
+        components: rust-src
     - name: Install espup and espflash
       uses: taiki-e/install-action@v2
       with:
-        tool: espup,espflash@3.3.0
+        tool: espup,espflash@4.7.0
     - name: Cache Xtensa ESP toolchain
       id: cache-esp
       uses: actions/cache@v4
@@ -162,25 +165,37 @@ jobs:
         path: |
           ~/.rustup/toolchains/esp
           ~/export-esp.sh
-        key: esp-toolchain-1.82.0.3
+        key: esp-toolchain-1.95.0.0
     - name: Install Xtensa ESP toolchain
       if: steps.cache-esp.outputs.cache-hit != 'true'
-      run: espup install --targets esp32,esp32s3 --toolchain-version 1.82.0.3 --export-file ~/export-esp.sh
+      run: espup install --targets esp32,esp32s3 --toolchain-version 1.95.0.0 --export-file ~/export-esp.sh
     - name: Rust Cache (esp-pdu-firmware)
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: esp-pdu-firmware
-    - name: Build ESP32 and ESP32-S3 firmware
+    - name: Build ESP32, ESP32-S3, and ESP32-C5 firmware
       run: |
         source ~/export-esp.sh
         mkdir -p dist
         cd esp-pdu-firmware
-        cargo +esp build --release --target xtensa-esp32-none-elf --features esp32 --no-default-features
-        cargo +esp build --release --target xtensa-esp32s3-none-elf --features esp32s3 --no-default-features
+        cargo +esp build --release --target xtensa-esp32-none-elf --no-default-features --features esp32,band-2g
+        cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,band-2g
         cp target/xtensa-esp32-none-elf/release/esp-pdu-firmware ../dist/esp-pdu-firmware-esp32.elf
         cp target/xtensa-esp32s3-none-elf/release/esp-pdu-firmware ../dist/esp-pdu-firmware-esp32s3.elf
         espflash save-image --chip esp32 --merge target/xtensa-esp32-none-elf/release/esp-pdu-firmware ../dist/esp-pdu-firmware-esp32.bin
         espflash save-image --chip esp32s3 --merge target/xtensa-esp32s3-none-elf/release/esp-pdu-firmware ../dist/esp-pdu-firmware-esp32s3.bin
+
+        for spec in \
+          "esp32c5-5g-ble:esp32c5,band-5g,ble-kiss" \
+          "esp32c5-5g:esp32c5,band-5g" \
+          "esp32c5-2g-ble:esp32c5,band-2g,ble-kiss" \
+          "esp32c5-2g:esp32c5,band-2g"; do
+          name="${spec%%:*}"
+          features="${spec#*:}"
+          cargo build --release --target riscv32imac-unknown-none-elf --no-default-features --features "${features}"
+          cp target/riscv32imac-unknown-none-elf/release/esp-pdu-firmware "../dist/esp-pdu-firmware-${name}.elf"
+          espflash save-image --chip esp32c5 --merge target/riscv32imac-unknown-none-elf/release/esp-pdu-firmware "../dist/esp-pdu-firmware-${name}.bin"
+        done
     - name: Upload Firmware Artifacts
       uses: actions/upload-artifact@v4
       with:
