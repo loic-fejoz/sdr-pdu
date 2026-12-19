@@ -420,11 +420,11 @@ dependencies = [
 
 [[package]]
 name = "esp-pdu-protocol"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "esp-pdu-tnc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "hackrf-pdu-tx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "pdu-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1033,7 +1033,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pluto-pdu-tx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1267,7 +1267,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdr-pdu-utils"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
