@@ -2,7 +2,7 @@
 name = "esp-pdu-tnc"
 version = "0.1.0"
 edition = "2024"
-description = "Host TCP/WS KISS and CAT server bridging to an ESP32/ESP32-S3 ESP-NOW KISS TNC over USB serial"
+description = "Host TCP/WS KISS and CAT server bridging to an ESP32/ESP32-S3/ESP32-C5 ESP-NOW KISS TNC over USB serial (2.4 GHz and 5.6 GHz)"
 
 [dependencies]
 anyhow = { workspace = true }
@@ -14,6 +14,6 @@ tokio-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-tokio-serial = { version = "5.4.5", default-features = false }
+tokio-serial = { workspace = true }
 sdr-pdu-utils = { path = "../sdr-pdu-utils" }
 esp-pdu-protocol = { path = "../esp-pdu-protocol" }

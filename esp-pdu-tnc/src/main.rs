@@ -1,11 +1,11 @@
 mod tnc_server;
 
-use crate::tnc_server::{TncKissServer, TncKissWsServer};
+use crate::tnc_server::{TncKissServer, TncKissWsServer, TncTxMsg};
 use anyhow::Context;
 use clap::Parser;
 use esp_pdu_protocol::{
-    HardwareCommand, KissCommand, MAX_TX_POWER_QDBM, MIN_TX_POWER_QDBM, PhyRate,
-    channel_to_freq_hz, freq_hz_to_amateur_channel, is_valid_uart_baud,
+    HardwareCommand, KissCommand, MAX_TX_POWER_QDBM, MIN_TX_POWER_QDBM, PhyRate, RadioBand,
+    channel_band, channel_to_freq_hz, freq_hz_to_amateur_channel, is_valid_uart_baud,
 };
 use futures::{SinkExt, StreamExt};
 use sdr_pdu_utils::cat::CatServer;
@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc};
 use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
 use tokio_util::codec::{FramedRead, FramedWrite};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,7 +50,7 @@ struct Args {
     #[arg(short, long, default_value_t = 115200)]
     baud_rate: u32,
 
-    /// Initial center frequency in Hz (2400-2450 MHz French amateur band, channels 1-6)
+    /// Initial center frequency in Hz (2400-2439.5 MHz ch 1-6, or 5735-5835 MHz ch 149-165)
     #[arg(short, long, default_value_t = 2_412_000_000)]
     frequency: u64,
 
@@ -58,9 +58,9 @@ struct Args {
     #[arg(short, long, default_value_t = 0.0)]
     attenuation: f64,
 
-    /// ESP-NOW PHY data rate (1m, 2m, 5.5m, 11m, 6m, 9m, 12m, 18m, 24m, 36m, 48m, 54m, mcs0..mcs7, lr-512k, lr-250k)
-    #[arg(long, default_value = "1m")]
-    phy_rate: String,
+    /// ESP-NOW PHY data rate (default: 1m on 2.4 GHz, 6m on 5.6 GHz; 2.4 GHz supports 1m..54m, mcs0..mcs7, lr-512k, lr-250k; 5.6 GHz supports 6m..54m, mcs0..mcs7)
+    #[arg(long)]
+    phy_rate: Option<String>,
 
     /// Destination peer MAC address for TX (default: ff:ff:ff:ff:ff:ff for broadcast)
     #[arg(long, default_value = "ff:ff:ff:ff:ff:ff")]
@@ -113,6 +113,13 @@ fn parse_phy_rate(s: &str) -> anyhow::Result<PhyRate> {
         "lr-250k" => Ok(PhyRate::RateLr250K),
         _ => anyhow::bail!("Unsupported PHY rate '{}'", s),
     }
+}
+
+fn format_mac(mac: &[u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
 }
 
 fn parse_mac_address(s: &str) -> anyhow::Result<[u8; 6]> {
@@ -239,6 +246,459 @@ where
     Ok(())
 }
 
+struct SharedTncState {
+    freq_hz: Arc<AtomicU64>,
+    att_tenths: Arc<AtomicU64>,
+    applied_ch: Arc<AtomicU8>,
+    applied_qdbm: Arc<AtomicU8>,
+    cat_pending_ch: Arc<AtomicU8>,
+    cat_pending_qdbm: Arc<AtomicU8>,
+    last_rssi: Arc<AtomicI8>,
+    tx_activity_since_beacon: Arc<AtomicBool>,
+}
+
+/// Update host-side cached state for an outbound message before sending over serial.
+/// Returns `(raw_frame, optional_new_baud)`.
+fn apply_outbound_tx_msg(
+    msg: TncTxMsg,
+    firmware_band: Option<RadioBand>,
+    active_cfg: &mut ActiveRadioConfig,
+    applied_ch: &AtomicU8,
+    applied_qdbm: &AtomicU8,
+    tx_activity_since_beacon: &AtomicBool,
+) -> (Vec<u8>, Option<u32>) {
+    let (frame, is_client) = match msg {
+        TncTxMsg::ClientFrame(f) => (f, true),
+        TncTxMsg::BeaconFrame(f) => (f, false),
+    };
+    let mut baud_change_to = None;
+    if !frame.is_empty() {
+        match KissCommand::from_type_byte(frame[0]) {
+            Some(KissCommand::DataFrame) => {
+                if is_client {
+                    tx_activity_since_beacon.store(true, Ordering::SeqCst);
+                }
+            }
+            Some(KissCommand::TxDelay) if frame.len() >= 2 => {
+                active_cfg.tx_delay = Some(frame[1]);
+            }
+            Some(KissCommand::Persistence) if frame.len() >= 2 => {
+                active_cfg.persistence = Some(frame[1]);
+            }
+            Some(KissCommand::SlotTime) if frame.len() >= 2 => {
+                active_cfg.slot_time = Some(frame[1]);
+            }
+            Some(KissCommand::TxTail) if frame.len() >= 2 => {
+                active_cfg.tx_tail = Some(frame[1]);
+            }
+            Some(KissCommand::FullDuplex) if frame.len() >= 2 => {
+                active_cfg.full_duplex = Some(frame[1]);
+            }
+            Some(KissCommand::SetHardware) => match HardwareCommand::decode(&frame[1..]) {
+                Some(HardwareCommand::SetChannel(ch)) => {
+                    if let Some(ch_band) = channel_band(ch)
+                        && firmware_band.is_none_or(|b| b == ch_band)
+                    {
+                        applied_ch.store(ch, Ordering::SeqCst);
+                    }
+                }
+                Some(HardwareCommand::SetFrequencyHz(hz)) => {
+                    if let Some(ch) = freq_hz_to_amateur_channel(hz)
+                        && let Some(ch_band) = channel_band(ch)
+                        && firmware_band.is_none_or(|b| b == ch_band)
+                    {
+                        applied_ch.store(ch, Ordering::SeqCst);
+                    }
+                }
+                Some(HardwareCommand::SetTxPowerQdbm(qdbm)) => {
+                    applied_qdbm.store(
+                        qdbm.clamp(MIN_TX_POWER_QDBM, MAX_TX_POWER_QDBM),
+                        Ordering::SeqCst,
+                    );
+                }
+                Some(HardwareCommand::SetPhyRate(rate)) => {
+                    let target_band =
+                        firmware_band.or_else(|| channel_band(applied_ch.load(Ordering::SeqCst)));
+                    if let Some(band) = target_band
+                        && rate.is_valid_for_band(band)
+                    {
+                        active_cfg.phy_rate = rate;
+                    }
+                }
+                Some(HardwareCommand::SetPeerMac(mac)) => {
+                    active_cfg.peer_mac = mac;
+                }
+                Some(HardwareCommand::SetUartBaud(baud))
+                    if is_valid_uart_baud(baud) && baud != active_cfg.target_baud =>
+                {
+                    baud_change_to = Some(baud);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (frame, baud_change_to)
+}
+
+async fn run_serial_manager(
+    serial_port_path: String,
+    mut to_tnc_rx: mpsc::Receiver<TncTxMsg>,
+    from_tnc_tx: broadcast::Sender<Vec<u8>>,
+    state: SharedTncState,
+    mut active_cfg: ActiveRadioConfig,
+) -> anyhow::Result<()> {
+    let mut firmware_band: Option<RadioBand> = None;
+
+    'reconnect: loop {
+        let serial =
+            match connect_and_configure_serial(&serial_port_path, active_cfg.target_baud).await {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(
+                        "Serial connection to {} failed ({:#}); retrying in 1s...",
+                        serial_port_path, e
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue 'reconnect;
+                }
+            };
+
+        info!(
+            "Connected to ESP32 TNC on {} at {} baud",
+            serial_port_path, active_cfg.target_baud
+        );
+
+        let (serial_rx, serial_tx) = tokio::io::split(serial);
+        let mut reader = FramedRead::new(serial_rx, KissDecoder);
+        let mut writer = FramedWrite::new(serial_tx, KissEncoder);
+
+        if let Err(e) = push_active_config(
+            &mut writer,
+            state.applied_ch.load(Ordering::SeqCst),
+            state.applied_qdbm.load(Ordering::SeqCst),
+            &active_cfg,
+        )
+        .await
+        {
+            warn!(
+                "Failed to push initial TNC configuration ({}); reconnecting...",
+                e
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue 'reconnect;
+        }
+
+        let mut seen_nonzero_counters = false;
+        let mut last_src_mac = [0u8; 6];
+        let mut last_logged_status: Option<(u8, u8, PhyRate)> = None;
+        let mut missed_heartbeats: u8 = 0;
+        let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(3));
+        heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                cmd_opt = to_tnc_rx.recv() => {
+                    let Some(msg) = cmd_opt else {
+                        anyhow::bail!("Internal TX command channel closed");
+                    };
+                    let (frame, baud_change_to) = apply_outbound_tx_msg(
+                        msg,
+                        firmware_band,
+                        &mut active_cfg,
+                        &state.applied_ch,
+                        &state.applied_qdbm,
+                        &state.tx_activity_since_beacon,
+                    );
+
+                    if let Err(e) = writer.send(frame).await {
+                        warn!("Serial write error ({}); reconnecting...", e);
+                        break;
+                    }
+                    if let Some(new_baud) = baud_change_to {
+                        let wait_ms = if new_baud <= 19_200 || active_cfg.target_baud <= 19_200 {
+                            120
+                        } else {
+                            60
+                        };
+                        info!("Switching host serial baud rate in place to {}...", new_baud);
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        let mut serial = reader.into_inner().unsplit(writer.into_inner());
+                        if let Err(e) = serial.set_baud_rate(new_baud) {
+                            warn!("In-place serial baud change to {} failed ({}); reconnecting...", new_baud, e);
+                            break;
+                        }
+                        active_cfg.target_baud = new_baud;
+                        let (serial_rx, serial_tx) = tokio::io::split(serial);
+                        reader = FramedRead::new(serial_rx, KissDecoder);
+                        writer = FramedWrite::new(serial_tx, KissEncoder);
+                    }
+                }
+                res_opt = reader.next() => {
+                    match res_opt {
+                        Some(Ok(frame)) => {
+                            if frame.is_empty() {
+                                continue;
+                            }
+                            missed_heartbeats = 0;
+                            match KissCommand::from_type_byte(frame[0]) {
+                                Some(KissCommand::DataFrame) => {
+                                    let rssi = state.last_rssi.load(Ordering::Relaxed);
+                                    info!(
+                                        "RX PDU ({} bytes, src={}, last_rssi={} dBm)",
+                                        frame.len() - 1,
+                                        format_mac(&last_src_mac),
+                                        rssi
+                                    );
+                                    let _ = from_tnc_tx.send(frame);
+                                }
+                                Some(KissCommand::SetHardware) => {
+                                    match HardwareCommand::decode(&frame[1..]) {
+                                        Some(HardwareCommand::Status {
+                                            channel,
+                                            tx_power_qdbm,
+                                            phy_rate: status_rate,
+                                            rx_count,
+                                            tx_count,
+                                            last_rssi,
+                                            last_src_mac: src_mac,
+                                        }) => {
+                                            if seen_nonzero_counters && rx_count == 0 && tx_count == 0 {
+                                                warn!("Detected ESP32 reboot (counters reset to 0); re-applying radio configuration");
+                                                seen_nonzero_counters = false;
+                                                last_logged_status = None;
+                                                if active_cfg.target_baud != 115_200 {
+                                                    break;
+                                                }
+                                                if let Err(e) = push_active_config(
+                                                    &mut writer,
+                                                    state.applied_ch.load(Ordering::SeqCst),
+                                                    state.applied_qdbm.load(Ordering::SeqCst),
+                                                    &active_cfg,
+                                                )
+                                                .await
+                                                {
+                                                    warn!("Failed to re-push config after ESP32 reboot ({}); reconnecting...", e);
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            if rx_count > 0 || tx_count > 0 {
+                                                seen_nonzero_counters = true;
+                                            }
+
+                                            if let Some(reported_band) = channel_band(channel) {
+                                                firmware_band = Some(reported_band);
+                                            }
+
+                                            let prev_ch = state.applied_ch.load(Ordering::SeqCst);
+                                            if let (Some(prev_band), Some(new_band)) =
+                                                (channel_band(prev_ch), channel_band(channel))
+                                                && prev_band != new_band
+                                            {
+                                                warn!(
+                                                    "Firmware reported channel {} ({:?}), which differs from requested band {:?} (ch {}); adapting host state to firmware band",
+                                                    channel, new_band, prev_band, prev_ch
+                                                );
+                                            }
+
+                                            // Always reconcile host cache with firmware-reported rate so rejected
+                                            // commands or concurrent BLE changes never drift on reconnect.
+                                            active_cfg.phy_rate = status_rate;
+                                            last_src_mac = src_mac;
+                                            state.last_rssi.store(last_rssi, Ordering::Relaxed);
+                                            state.applied_ch.store(channel, Ordering::SeqCst);
+                                            state.applied_qdbm.store(tx_power_qdbm, Ordering::SeqCst);
+
+                                            let pending_ch = state.cat_pending_ch.swap(0, Ordering::SeqCst);
+                                            let band_mismatch = channel_band(pending_ch)
+                                                .zip(channel_band(channel))
+                                                .is_some_and(|(pb, nb)| pb != nb);
+                                            if (pending_ch == 0 || pending_ch == channel || band_mismatch)
+                                                && freq_hz_to_amateur_channel(state.freq_hz.load(Ordering::SeqCst))
+                                                    != Some(channel)
+                                                && let Some(hz) = channel_to_freq_hz(channel)
+                                            {
+                                                state.freq_hz.store(hz, Ordering::SeqCst);
+                                            }
+
+                                            let pending_qdbm = state.cat_pending_qdbm.swap(0, Ordering::SeqCst);
+                                            if (pending_qdbm == 0 || pending_qdbm == tx_power_qdbm)
+                                                && attenuation_tenths_to_qdbm(state.att_tenths.load(Ordering::SeqCst))
+                                                    != tx_power_qdbm
+                                            {
+                                                state.att_tenths.store(
+                                                    qdbm_to_attenuation_tenths(tx_power_qdbm),
+                                                    Ordering::SeqCst,
+                                                );
+                                            }
+
+                                            let status_key = (channel, tx_power_qdbm, status_rate);
+                                            if last_logged_status != Some(status_key) {
+                                                last_logged_status = Some(status_key);
+                                                info!(
+                                                    "ESP32 status: ch={} ({:?} Hz), power={:.2} dBm, rate={:?}, rx={}, tx={}, rssi={} dBm, last_src={}",
+                                                    channel,
+                                                    channel_to_freq_hz(channel),
+                                                    f64::from(tx_power_qdbm) / 4.0,
+                                                    status_rate,
+                                                    rx_count,
+                                                    tx_count,
+                                                    last_rssi,
+                                                    format_mac(&src_mac),
+                                                );
+                                            } else {
+                                                debug!(
+                                                    "ESP32 status: ch={} ({:?} Hz), power={:.2} dBm, rate={:?}, rx={}, tx={}, rssi={} dBm, last_src={}",
+                                                    channel,
+                                                    channel_to_freq_hz(channel),
+                                                    f64::from(tx_power_qdbm) / 4.0,
+                                                    status_rate,
+                                                    rx_count,
+                                                    tx_count,
+                                                    last_rssi,
+                                                    format_mac(&src_mac),
+                                                );
+                                            }
+                                        }
+                                        Some(HardwareCommand::PeerMac(mac)) => {
+                                            active_cfg.peer_mac = mac;
+                                            info!(
+                                                "ESP32 TX peer MAC: {}",
+                                                format_mac(&mac),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    let _ = from_tnc_tx.send(frame);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(Err(e)) => {
+                            warn!("Serial read error ({}); reconnecting...", e);
+                            break;
+                        }
+                        None => {
+                            warn!("Serial port {} closed; reconnecting...", serial_port_path);
+                            break;
+                        }
+                    }
+                }
+                _ = heartbeat_interval.tick() => {
+                    if active_cfg.target_baud != 115_200 {
+                        if missed_heartbeats >= 2 {
+                            warn!("ESP32 unresponsive at {} baud (possible reboot to 115200); reconnecting...", active_cfg.target_baud);
+                            break;
+                        }
+                        missed_heartbeats = missed_heartbeats.saturating_add(1);
+                        if let Some(frame) = encode_hw_kiss_frame(HardwareCommand::GetStatus)
+                            && writer.send(frame).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn run_cat_watcher(
+    freq_watch: Arc<AtomicU64>,
+    att_watch: Arc<AtomicU64>,
+    applied_ch_watch: Arc<AtomicU8>,
+    applied_qdbm_watch: Arc<AtomicU8>,
+    cat_pending_ch_watch: Arc<AtomicU8>,
+    cat_pending_qdbm_watch: Arc<AtomicU8>,
+    cat_to_tnc: mpsc::Sender<TncTxMsg>,
+) -> anyhow::Result<()> {
+    let mut last_freq = freq_watch.load(Ordering::SeqCst);
+    let mut last_att = att_watch.load(Ordering::SeqCst);
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        interval.tick().await;
+
+        let cur_freq = freq_watch.load(Ordering::SeqCst);
+        if cur_freq != last_freq {
+            let active_band = channel_band(applied_ch_watch.load(Ordering::SeqCst));
+            let target_ch = freq_hz_to_amateur_channel(cur_freq)
+                .filter(|&ch| active_band.is_none_or(|b| channel_band(ch) == Some(b)));
+            if let Some(ch) = target_ch {
+                if ch != applied_ch_watch.swap(ch, Ordering::SeqCst) {
+                    cat_pending_ch_watch.store(ch, Ordering::SeqCst);
+                    info!(
+                        "CAT frequency update: {} Hz -> Wi-Fi channel {}",
+                        cur_freq, ch
+                    );
+                    if let Some(frame) = encode_hw_kiss_frame(HardwareCommand::SetChannel(ch)) {
+                        cat_to_tnc
+                            .send(TncTxMsg::ClientFrame(frame))
+                            .await
+                            .context("Serial TX channel closed")?;
+                    }
+                }
+                last_freq = cur_freq;
+            } else {
+                warn!(
+                    "CAT requested out-of-band frequency {} Hz for active band {:?}; reverting",
+                    cur_freq, active_band
+                );
+                freq_watch.store(last_freq, Ordering::SeqCst);
+            }
+        }
+
+        let cur_att = att_watch.load(Ordering::SeqCst);
+        if cur_att != last_att {
+            let qdbm = attenuation_tenths_to_qdbm(cur_att);
+            if qdbm != applied_qdbm_watch.swap(qdbm, Ordering::SeqCst) {
+                cat_pending_qdbm_watch.store(qdbm, Ordering::SeqCst);
+                info!(
+                    "CAT attenuation update: {:.1} dB -> TX power {:.2} dBm",
+                    (cur_att as f64) / 10.0,
+                    f64::from(qdbm) / 4.0
+                );
+                if let Some(frame) = encode_hw_kiss_frame(HardwareCommand::SetTxPowerQdbm(qdbm)) {
+                    cat_to_tnc
+                        .send(TncTxMsg::ClientFrame(frame))
+                        .await
+                        .context("Serial TX channel closed")?;
+                }
+            }
+            last_att = cur_att;
+        }
+    }
+}
+
+async fn run_beacon(
+    callsign: Option<String>,
+    beacon_interval_secs: u64,
+    tx_activity_since_beacon: Arc<AtomicBool>,
+    beacon_to_tnc: mpsc::Sender<TncTxMsg>,
+) -> anyhow::Result<()> {
+    let Some(cs) = callsign else {
+        return std::future::pending::<anyhow::Result<()>>().await;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(beacon_interval_secs));
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        if tx_activity_since_beacon.swap(false, Ordering::SeqCst) {
+            let id_text = format!("DE {} ESP-PDU-TNC", cs);
+            let mut frame = Vec::with_capacity(1 + id_text.len());
+            frame.push(KissCommand::DataFrame as u8);
+            frame.extend_from_slice(id_text.as_bytes());
+            beacon_to_tnc
+                .send(TncTxMsg::BeaconFrame(frame))
+                .await
+                .context("Beacon TX channel closed")?;
+            info!("Transmitted amateur radio callsign ID beacon: {}", id_text);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -283,32 +743,44 @@ async fn main() -> anyhow::Result<()> {
 
     let initial_ch = freq_hz_to_amateur_channel(args.frequency).with_context(|| {
         format!(
-            "Initial frequency {} Hz is outside legal French 2.4 GHz amateur Wi-Fi channels 1..=6 (2400-2450 MHz)",
+            "Initial frequency {} Hz is outside legal amateur Wi-Fi channels (2.4 GHz ch 1..=6 or non-DFS 5.6 GHz ch 149..=165)",
             args.frequency
         )
     })?;
-    let phy_rate = parse_phy_rate(&args.phy_rate)?;
+    let initial_band = channel_band(initial_ch).context("Failed to determine band for channel")?;
+    let phy_rate = match args.phy_rate.as_deref() {
+        Some(raw) => {
+            let parsed = parse_phy_rate(raw)?;
+            if !parsed.is_valid_for_band(initial_band) {
+                anyhow::bail!(
+                    "PHY rate '{}' ({:?}) is not valid for {:?} (channel {})",
+                    raw,
+                    parsed,
+                    initial_band,
+                    initial_ch
+                );
+            }
+            parsed
+        }
+        None => PhyRate::default_for_band(initial_band),
+    };
     let peer_mac = parse_mac_address(&args.peer_mac)?;
-    let initial_att_tenths = (args.attenuation * 10.0).round() as u64;
+    let initial_att_tenths = (args.attenuation.clamp(0.0, 18.0) * 10.0).round() as u64;
     let initial_qdbm = attenuation_tenths_to_qdbm(initial_att_tenths);
 
     info!(
-        "Starting esp-pdu-tnc on {} (target {} baud, ch={}, {} Hz, {:.2} dBm, {:?}, peer={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X})",
+        "Starting esp-pdu-tnc on {} (target {} baud, {:?}, ch={}, {} Hz, {:.2} dBm, {:?}, peer={})",
         args.serial_port,
         args.baud_rate,
+        initial_band,
         initial_ch,
         channel_to_freq_hz(initial_ch).unwrap_or(args.frequency),
         f64::from(initial_qdbm) / 4.0,
         phy_rate,
-        peer_mac[0],
-        peer_mac[1],
-        peer_mac[2],
-        peer_mac[3],
-        peer_mac[4],
-        peer_mac[5]
+        format_mac(&peer_mac),
     );
 
-    let (to_tnc_tx, mut to_tnc_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (to_tnc_tx, to_tnc_rx) = mpsc::channel::<TncTxMsg>(128);
     let (from_tnc_tx, _) = broadcast::channel::<Vec<u8>>(128);
 
     let freq_atomic = Arc::new(AtomicU64::new(args.frequency));
@@ -320,381 +792,50 @@ async fn main() -> anyhow::Result<()> {
     let last_rssi_atomic = Arc::new(AtomicI8::new(0));
     let tx_activity_since_beacon = Arc::new(AtomicBool::new(false));
 
-    let serial_port_path = args.serial_port.clone();
-    let from_tnc_tx_clone = from_tnc_tx.clone();
-    let rssi_rx = last_rssi_atomic.clone();
-    let freq_rx = freq_atomic.clone();
-    let att_rx = att_atomic.clone();
-    let applied_ch_rx = applied_ch.clone();
-    let applied_qdbm_rx = applied_qdbm.clone();
-    let cat_pending_ch_rx = cat_pending_ch.clone();
-    let cat_pending_qdbm_rx = cat_pending_qdbm.clone();
-    let tx_activity_serial = tx_activity_since_beacon.clone();
-
-    let serial_manager_fut = async move {
-        let mut active_cfg = ActiveRadioConfig {
-            phy_rate,
-            peer_mac,
-            tx_delay: None,
-            persistence: None,
-            slot_time: None,
-            tx_tail: None,
-            full_duplex: None,
-            target_baud: args.baud_rate,
-        };
-
-        'reconnect: loop {
-            let serial =
-                match connect_and_configure_serial(&serial_port_path, active_cfg.target_baud).await
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!(
-                            "Serial connection to {} failed ({:#}); retrying in 1s...",
-                            serial_port_path, e
-                        );
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue 'reconnect;
-                    }
-                };
-
-            info!(
-                "Connected to ESP32 TNC on {} at {} baud",
-                serial_port_path, active_cfg.target_baud
-            );
-
-            let (serial_rx, serial_tx) = tokio::io::split(serial);
-            let mut reader = FramedRead::new(serial_rx, KissDecoder);
-            let mut writer = FramedWrite::new(serial_tx, KissEncoder);
-
-            if let Err(e) = push_active_config(
-                &mut writer,
-                applied_ch_rx.load(Ordering::SeqCst),
-                applied_qdbm_rx.load(Ordering::SeqCst),
-                &active_cfg,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to push initial TNC configuration ({}); reconnecting...",
-                    e
-                );
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue 'reconnect;
-            }
-
-            let mut seen_nonzero_counters = false;
-            let mut last_src_mac = [0u8; 6];
-            let mut missed_heartbeats: u8 = 0;
-            let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(3));
-            heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-            loop {
-                tokio::select! {
-                    cmd_opt = to_tnc_rx.recv() => {
-                        let Some(frame) = cmd_opt else {
-                            anyhow::bail!("Internal TX command channel closed");
-                        };
-                        let mut baud_change_to = None;
-                        if !frame.is_empty() {
-                            match KissCommand::from_type_byte(frame[0]) {
-                                Some(KissCommand::DataFrame) => {
-                                    tx_activity_serial.store(true, Ordering::SeqCst);
-                                }
-                                Some(KissCommand::TxDelay) if frame.len() >= 2 => {
-                                    active_cfg.tx_delay = Some(frame[1]);
-                                }
-                                Some(KissCommand::Persistence) if frame.len() >= 2 => {
-                                    active_cfg.persistence = Some(frame[1]);
-                                }
-                                Some(KissCommand::SlotTime) if frame.len() >= 2 => {
-                                    active_cfg.slot_time = Some(frame[1]);
-                                }
-                                Some(KissCommand::TxTail) if frame.len() >= 2 => {
-                                    active_cfg.tx_tail = Some(frame[1]);
-                                }
-                                Some(KissCommand::FullDuplex) if frame.len() >= 2 => {
-                                    active_cfg.full_duplex = Some(frame[1]);
-                                }
-                                Some(KissCommand::SetHardware) => {
-                                    match HardwareCommand::decode(&frame[1..]) {
-                                        Some(HardwareCommand::SetChannel(ch)) => {
-                                            applied_ch_rx.store(ch, Ordering::SeqCst);
-                                        }
-                                        Some(HardwareCommand::SetFrequencyHz(hz)) => {
-                                            if let Some(ch) = freq_hz_to_amateur_channel(hz) {
-                                                applied_ch_rx.store(ch, Ordering::SeqCst);
-                                            }
-                                        }
-                                        Some(HardwareCommand::SetTxPowerQdbm(qdbm)) => {
-                                            applied_qdbm_rx.store(qdbm, Ordering::SeqCst);
-                                        }
-                                        Some(HardwareCommand::SetPhyRate(rate)) => {
-                                            active_cfg.phy_rate = rate;
-                                        }
-                                        Some(HardwareCommand::SetPeerMac(mac)) => {
-                                            active_cfg.peer_mac = mac;
-                                        }
-                                        Some(HardwareCommand::SetUartBaud(baud))
-                                            if is_valid_uart_baud(baud)
-                                                && baud != active_cfg.target_baud =>
-                                        {
-                                            active_cfg.target_baud = baud;
-                                            baud_change_to = Some(baud);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if let Err(e) = writer.send(frame).await {
-                            warn!("Serial write error ({}); reconnecting...", e);
-                            break;
-                        }
-                        if let Some(new_baud) = baud_change_to {
-                            info!("Switching host serial baud rate to {}...", new_baud);
-                            tokio::time::sleep(Duration::from_millis(60)).await;
-                            continue 'reconnect;
-                        }
-                    }
-                    res_opt = reader.next() => {
-                        match res_opt {
-                            Some(Ok(frame)) => {
-                                if frame.is_empty() {
-                                    continue;
-                                }
-                                missed_heartbeats = 0;
-                                match KissCommand::from_type_byte(frame[0]) {
-                                    Some(KissCommand::DataFrame) => {
-                                        let rssi = rssi_rx.load(Ordering::Relaxed);
-                                        info!(
-                                            "RX PDU ({} bytes, src={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}, last_rssi={} dBm)",
-                                            frame.len() - 1,
-                                            last_src_mac[0],
-                                            last_src_mac[1],
-                                            last_src_mac[2],
-                                            last_src_mac[3],
-                                            last_src_mac[4],
-                                            last_src_mac[5],
-                                            rssi
-                                        );
-                                        let _ = from_tnc_tx_clone.send(frame);
-                                    }
-                                    Some(KissCommand::SetHardware) => {
-                                        match HardwareCommand::decode(&frame[1..]) {
-                                            Some(HardwareCommand::Status {
-                                                channel,
-                                                tx_power_qdbm,
-                                                phy_rate: status_rate,
-                                                rx_count,
-                                                tx_count,
-                                                last_rssi,
-                                                last_src_mac: src_mac,
-                                            }) => {
-                                                if seen_nonzero_counters && rx_count == 0 && tx_count == 0 {
-                                                    warn!("Detected ESP32 reboot (counters reset to 0); re-applying radio configuration");
-                                                    seen_nonzero_counters = false;
-                                                    if active_cfg.target_baud != 115_200 {
-                                                        break;
-                                                    }
-                                                    if let Err(e) = push_active_config(
-                                                        &mut writer,
-                                                        applied_ch_rx.load(Ordering::SeqCst),
-                                                        applied_qdbm_rx.load(Ordering::SeqCst),
-                                                        &active_cfg,
-                                                    )
-                                                    .await
-                                                    {
-                                                        warn!("Failed to re-push config after ESP32 reboot ({}); reconnecting...", e);
-                                                        break;
-                                                    }
-                                                    continue;
-                                                }
-                                                if rx_count > 0 || tx_count > 0 {
-                                                    seen_nonzero_counters = true;
-                                                }
-
-                                                last_src_mac = src_mac;
-                                                rssi_rx.store(last_rssi, Ordering::Relaxed);
-                                                applied_ch_rx.store(channel, Ordering::SeqCst);
-                                                applied_qdbm_rx.store(tx_power_qdbm, Ordering::SeqCst);
-
-                                                let pending_ch = cat_pending_ch_rx.swap(0, Ordering::SeqCst);
-                                                if (pending_ch == 0 || pending_ch == channel)
-                                                    && freq_hz_to_amateur_channel(freq_rx.load(Ordering::SeqCst))
-                                                        != Some(channel)
-                                                    && let Some(hz) = channel_to_freq_hz(channel)
-                                                {
-                                                    freq_rx.store(hz, Ordering::SeqCst);
-                                                }
-
-                                                let pending_qdbm = cat_pending_qdbm_rx.swap(0, Ordering::SeqCst);
-                                                if (pending_qdbm == 0 || pending_qdbm == tx_power_qdbm)
-                                                    && attenuation_tenths_to_qdbm(att_rx.load(Ordering::SeqCst))
-                                                        != tx_power_qdbm
-                                                {
-                                                    att_rx.store(
-                                                        qdbm_to_attenuation_tenths(tx_power_qdbm),
-                                                        Ordering::SeqCst,
-                                                    );
-                                                }
-
-                                                info!(
-                                                    "ESP32 status: ch={} ({:?} Hz), power={:.2} dBm, rate={:?}, rx={}, tx={}, rssi={} dBm, last_src={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                                                    channel,
-                                                    channel_to_freq_hz(channel),
-                                                    f64::from(tx_power_qdbm) / 4.0,
-                                                    status_rate,
-                                                    rx_count,
-                                                    tx_count,
-                                                    last_rssi,
-                                                    src_mac[0],
-                                                    src_mac[1],
-                                                    src_mac[2],
-                                                    src_mac[3],
-                                                    src_mac[4],
-                                                    src_mac[5]
-                                                );
-                                            }
-                                            Some(HardwareCommand::PeerMac(mac)) => {
-                                                info!(
-                                                    "ESP32 TX peer MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                                                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                                                );
-                                            }
-                                            _ => {}
-                                        }
-                                        let _ = from_tnc_tx_clone.send(frame);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Some(Err(e)) => {
-                                warn!("Serial read error ({}); reconnecting...", e);
-                                break;
-                            }
-                            None => {
-                                warn!("Serial port {} closed; reconnecting...", serial_port_path);
-                                break;
-                            }
-                        }
-                    }
-                    _ = heartbeat_interval.tick() => {
-                        if active_cfg.target_baud != 115_200 {
-                            if missed_heartbeats >= 2 {
-                                warn!("ESP32 unresponsive at {} baud (possible reboot to 115200); reconnecting...", active_cfg.target_baud);
-                                break;
-                            }
-                            missed_heartbeats = missed_heartbeats.saturating_add(1);
-                            if let Some(frame) = encode_hw_kiss_frame(HardwareCommand::GetStatus)
-                                && writer.send(frame).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
+    let active_cfg = ActiveRadioConfig {
+        phy_rate,
+        peer_mac,
+        tx_delay: None,
+        persistence: None,
+        slot_time: None,
+        tx_tail: None,
+        full_duplex: None,
+        target_baud: args.baud_rate,
     };
 
-    // CAT parameter watcher task: translates CAT frequency & attenuation updates into KISS SetHardware
-    let freq_watch = freq_atomic.clone();
-    let att_watch = att_atomic.clone();
-    let applied_ch_watch = applied_ch.clone();
-    let applied_qdbm_watch = applied_qdbm.clone();
-    let cat_pending_ch_watch = cat_pending_ch.clone();
-    let cat_pending_qdbm_watch = cat_pending_qdbm.clone();
-    let cat_to_tnc = to_tnc_tx.clone();
-    let cat_watch_fut = async move {
-        let mut last_freq = freq_watch.load(Ordering::SeqCst);
-        let mut last_att = att_watch.load(Ordering::SeqCst);
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            interval.tick().await;
+    let serial_manager_fut = run_serial_manager(
+        args.serial_port.clone(),
+        to_tnc_rx,
+        from_tnc_tx.clone(),
+        SharedTncState {
+            freq_hz: freq_atomic.clone(),
+            att_tenths: att_atomic.clone(),
+            applied_ch: applied_ch.clone(),
+            applied_qdbm: applied_qdbm.clone(),
+            cat_pending_ch: cat_pending_ch.clone(),
+            cat_pending_qdbm: cat_pending_qdbm.clone(),
+            last_rssi: last_rssi_atomic.clone(),
+            tx_activity_since_beacon: tx_activity_since_beacon.clone(),
+        },
+        active_cfg,
+    );
 
-            let cur_freq = freq_watch.load(Ordering::SeqCst);
-            if cur_freq != last_freq {
-                if let Some(ch) = freq_hz_to_amateur_channel(cur_freq) {
-                    if ch != applied_ch_watch.swap(ch, Ordering::SeqCst) {
-                        cat_pending_ch_watch.store(ch, Ordering::SeqCst);
-                        info!(
-                            "CAT frequency update: {} Hz -> Wi-Fi channel {}",
-                            cur_freq, ch
-                        );
-                        if let Some(frame) = encode_hw_kiss_frame(HardwareCommand::SetChannel(ch)) {
-                            cat_to_tnc
-                                .send(frame)
-                                .await
-                                .context("Serial TX channel closed")?;
-                        }
-                    }
-                    last_freq = cur_freq;
-                } else {
-                    warn!(
-                        "CAT requested out-of-band frequency {} Hz (must be within French 2.4 GHz amateur channels 1..=6); reverting",
-                        cur_freq
-                    );
-                    freq_watch.store(last_freq, Ordering::SeqCst);
-                }
-            }
+    let cat_watch_fut = run_cat_watcher(
+        freq_atomic.clone(),
+        att_atomic.clone(),
+        applied_ch,
+        applied_qdbm,
+        cat_pending_ch,
+        cat_pending_qdbm,
+        to_tnc_tx.clone(),
+    );
 
-            let cur_att = att_watch.load(Ordering::SeqCst);
-            if cur_att != last_att {
-                let qdbm = attenuation_tenths_to_qdbm(cur_att);
-                if qdbm != applied_qdbm_watch.swap(qdbm, Ordering::SeqCst) {
-                    cat_pending_qdbm_watch.store(qdbm, Ordering::SeqCst);
-                    info!(
-                        "CAT attenuation update: {:.1} dB -> TX power {:.2} dBm",
-                        (cur_att as f64) / 10.0,
-                        f64::from(qdbm) / 4.0
-                    );
-                    if let Some(frame) = encode_hw_kiss_frame(HardwareCommand::SetTxPowerQdbm(qdbm))
-                    {
-                        cat_to_tnc
-                            .send(frame)
-                            .await
-                            .context("Serial TX channel closed")?;
-                    }
-                }
-                last_att = cur_att;
-            }
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
-
-    let beacon_to_tnc = to_tnc_tx.clone();
-    let beacon_interval_secs = args.beacon_interval_secs;
-    let beacon_fut = async move {
-        let Some(cs) = callsign else {
-            return std::future::pending::<anyhow::Result<()>>().await;
-        };
-        let mut interval = tokio::time::interval(Duration::from_secs(beacon_interval_secs));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if tx_activity_since_beacon.swap(false, Ordering::SeqCst) {
-                let id_text = format!("DE {} ESP-PDU-TNC", cs);
-                let mut frame = Vec::with_capacity(1 + id_text.len());
-                frame.push(KissCommand::DataFrame as u8);
-                frame.extend_from_slice(id_text.as_bytes());
-                beacon_to_tnc
-                    .send(frame)
-                    .await
-                    .context("Beacon TX channel closed")?;
-                info!("Transmitted amateur radio callsign ID beacon: {}", id_text);
-            }
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
+    let beacon_fut = run_beacon(
+        callsign,
+        args.beacon_interval_secs,
+        tx_activity_since_beacon,
+        to_tnc_tx.clone(),
+    );
 
     let kiss_addr = format!("{}:{}", args.listen, args.kiss_port);
     let kiss_ws_addr = format!("{}:{}", args.listen, args.kiss_ws_port);
@@ -760,5 +901,112 @@ mod tests {
         assert!(parse_mac_address("48:27:e2:e4:74:c").is_err());
         assert!(parse_mac_address("0048:27:e2:e4:74:2c").is_err());
         assert!(parse_mac_address("zz:27:e2:e4:74:2c").is_err());
+    }
+
+    fn make_cfg(rate: PhyRate) -> ActiveRadioConfig {
+        ActiveRadioConfig {
+            phy_rate: rate,
+            peer_mac: [0xFF; 6],
+            tx_delay: None,
+            persistence: None,
+            slot_time: None,
+            tx_tail: None,
+            full_duplex: None,
+            target_baud: 115_200,
+        }
+    }
+
+    #[test]
+    fn test_beacon_frame_does_not_rearm_tx_activity() {
+        let mut cfg = make_cfg(PhyRate::Rate6M);
+        let applied_ch = AtomicU8::new(149);
+        let applied_qdbm = AtomicU8::new(80);
+        let tx_activity = AtomicBool::new(false);
+
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::BeaconFrame(vec![0x00, b'I', b'D']),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert!(!tx_activity.load(Ordering::SeqCst));
+
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::ClientFrame(vec![0x00, b'H', b'I']),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert!(tx_activity.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_cross_band_commands_do_not_mutate_cached_state() {
+        let mut cfg = make_cfg(PhyRate::Rate6M);
+        let applied_ch = AtomicU8::new(149);
+        let applied_qdbm = AtomicU8::new(80);
+        let tx_activity = AtomicBool::new(false);
+
+        // Cross-band channel/frequency/rate on a known 5 GHz board must not mutate cached state.
+        let ch_cmd = encode_hw_kiss_frame(HardwareCommand::SetChannel(1)).unwrap();
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::ClientFrame(ch_cmd),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert_eq!(applied_ch.load(Ordering::SeqCst), 149);
+
+        let hz_cmd = encode_hw_kiss_frame(HardwareCommand::SetFrequencyHz(2_412_000_000)).unwrap();
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::ClientFrame(hz_cmd),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert_eq!(applied_ch.load(Ordering::SeqCst), 149);
+
+        let rate_cmd = encode_hw_kiss_frame(HardwareCommand::SetPhyRate(PhyRate::Rate1ML)).unwrap();
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::ClientFrame(rate_cmd),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert_eq!(cfg.phy_rate, PhyRate::Rate6M);
+
+        // In-band updates still update cached state optimistically.
+        let ch153_cmd = encode_hw_kiss_frame(HardwareCommand::SetChannel(153)).unwrap();
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::ClientFrame(ch153_cmd),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert_eq!(applied_ch.load(Ordering::SeqCst), 153);
+
+        let mcs0_cmd =
+            encode_hw_kiss_frame(HardwareCommand::SetPhyRate(PhyRate::RateMcs0Lgi)).unwrap();
+        let _ = apply_outbound_tx_msg(
+            TncTxMsg::ClientFrame(mcs0_cmd),
+            Some(RadioBand::Band5G),
+            &mut cfg,
+            &applied_ch,
+            &applied_qdbm,
+            &tx_activity,
+        );
+        assert_eq!(cfg.phy_rate, PhyRate::RateMcs0Lgi);
     }
 }

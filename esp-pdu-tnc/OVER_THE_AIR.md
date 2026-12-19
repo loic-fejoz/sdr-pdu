@@ -21,6 +21,29 @@ In France, the 2.4 GHz amateur radio allocation is **2400–2450 MHz**. `esp-pdu
 - Encryption is **disabled** (`encrypt: false`) for amateur radio compliance.
 - Upper-layer PDUs are responsible for station callsign identification.
 
+### 1.1 6 cm (5.6 GHz) Amateur Band Plan (ESP32-C5 `band-5g`, Universal Non-DFS Subset)
+
+In France (ANFR / IARU Region 1) and Region 3, the 6 cm amateur radio allocation is **5650–5850 MHz** (`5650–5925 MHz` in Region 2). On ESP32-C5 builds with `--features band-5g`, `esp-pdu-protocol` and `esp-pdu-firmware` explicitly set `CountryInfo::from(*b"FR")` (never relying on `esp-radio`'s `"CN"` default) and restrict operation to the **5 standard 20 MHz non-DFS Wi-Fi channels** that sit inside the 6 cm amateur allocation across **all three IARU regions**:
+
+| Channel | Center Frequency (`f_c`) | Occupied ~20 MHz (OFDM) |
+|---------|--------------------------|-------------------------|
+| 149     | 5745 MHz (default)       | 5735 – 5755 MHz         |
+| 153     | 5765 MHz                 | 5755 – 5775 MHz         |
+| 157     | 5785 MHz                 | 5775 – 5795 MHz         |
+| 161     | 5805 MHz                 | 5795 – 5815 MHz         |
+| 165     | 5825 MHz                 | 5815 – 5835 MHz         |
+
+- Formula: $f_c = 5000 + 5 \times \text{channel}\text{ MHz}$.
+- **Excluded channels:**
+  - `132, 136, 140` (`5650–5710 MHz`): DFS channels immediately adjacent to primary C-band weather radars (`5600–5650 MHz`) and overlapping IARU Region 1 satellite uplink / narrowband segments (`5650–5680 MHz`). ESP32-C5 has **no** active DFS radar detection (CAC / In-Service Monitoring).
+  - `144` (`5710–5730 MHz`): DFS channel that also straddles the `5725 MHz` ETSI/FR regulatory boundary.
+  - `169` (`5845 MHz`): spills to `5855 MHz`, outside the `5650–5850 MHz` allocation.
+- Default PHY rate is **`6m` (IEEE 802.11a OFDM)**. 802.11b DSSS/CCK and Espressif 802.11LR do not exist on 5 GHz and are rejected by firmware and `esp-pdu-tnc`.
+- Note: Under Espressif's `FR` (`ESP_WIFI_REGULATORY_TYPE_CE`) regulatory blob, channels `149..=173` are permitted as non-DFS with an internal SRD EIRP cap of ~13–14 dBm inside the Wi-Fi binary blob (regardless of the KISS-reported `20.00 dBm` request).
+
+> [!WARNING]
+> **Do NOT modify `AMATEUR_5GHZ_CHANNELS`, `MIN/MAX_AMATEUR_CHANNEL`, or `CountryInfo` lightly:** Widening channels into DFS ranges (`132..=144`), past `5850 MHz` (ch `169+`), or past `2450 MHz` (ch `7+`) risks interfering with primary weather/military radars, amateur satellite uplinks, or non-amateur spectrum. Operators are solely responsible for verifying national license terms, IARU bandplans, EIRP limits, and antenna VSWR before changing channel or country restrictions.
+
 ---
 
 ## 2. Physical Layer (PHY) Modulation & Preamble
@@ -55,7 +78,7 @@ This is the default and simplest mode to decode with an SDR.
 
 - **`2m` (802.11b):** Same 144-bit + 48-bit 1 Mbps DBPSK preamble/header, then **DQPSK** (1 MSym/s, 2 bits/sym) spread by the same 11-chip Barker sequence.
 - **`5.5m` / `11m` (802.11b CCK):** Same 1 Mbps DBPSK preamble/header, then Complementary Code Keying (CCK) at 1.375 MSym/s (4 or 8 bits/sym).
-- **`6m`–`54m` (802.11g ERP-OFDM):**
+- **`6m`–`54m` (802.11g ERP-OFDM / 802.11a OFDM):**
   - 20 MHz channel, 64-point FFT, 52 active subcarriers (48 data + 4 pilots at `±7, ±21`), 312.5 kHz subcarrier spacing, 4.0 µs symbol (3.2 µs IFFT + 0.8 µs cyclic prefix).
   - Preamble: 10× Short Training Symbols (8 µs) + 2× Long Training Symbols with 1.6 µs GI (8 µs) + 1× SIGNAL symbol (BPSK, rate 1/2 convolutional code `K=7, G=[133_8, 171_8]`).
   - Data symbols use BPSK (`6m, 9m`), QPSK (`12m, 18m`), 16-QAM (`24m, 36m`), or 64-QAM (`48m, 54m`) with 802.11a/g scrambler `x^7 + x^4 + 1`.
@@ -81,7 +104,7 @@ Once the PHY PSDU bytes are decoded, the MPDU is a standard **IEEE 802.11 Manage
 |--------|------------------|------|---------------|
 | 0..2   | Frame Control    | 2 B  | `0xD0 0x00` (`0x00D0` LE: Version 0, Type 0 = Management, Subtype 13 = Action) |
 | 2..4   | Duration / ID    | 2 B  | `0x00 0x00` (broadcast) |
-| 4..10  | Address 1 (DA)   | 6 B  | `FF:FF:FF:FF:FF:FF` (Broadcast destination) |
+| 4..10  | Address 1 (DA)   | 6 B  | `FF:FF:FF:FF:FF:FF` (default broadcast; or unicast MAC via `SetPeerMac`) |
 | 10..16 | Address 2 (SA)   | 6 B  | Transmitter STA MAC address (e.g. `fc:b4:67:74:32:84`) |
 | 16..22 | Address 3 (BSSID)| 6 B  | `FF:FF:FF:FF:FF:FF` (Wildcard BSSID) |
 | 22..24 | Sequence Control | 2 B  | LE: bits 0–3 Fragment (`0`), bits 4–15 Sequence Number |
@@ -128,4 +151,4 @@ In Espressif's ESP-NOW stack (`esp_now_send(dst_addr, data, len)`), the driver *
 
 - If `dst_addr` is not present in the peer table, `esp_now_send()` fails with `ESP_ERR_ESPNOW_NOT_FOUND` (`12393`) — **even when `dst_addr` is the broadcast address `FF:FF:FF:FF:FF:FF`**.
 - Registering `FF:FF:FF:FF:FF:FF` as a peer with `encrypt: false` and `channel: None` does **not** create a one-to-one connection; it simply provides the transmit policy (unencrypted, use current Wi-Fi channel, no LMK key) required by `esp_now_send()`.
-- On the receiving side, any ESP32 listening on the same channel receives `FF:FF:FF:FF:FF:FF` broadcast frames without needing to register the transmitter's MAC address as a peer. (`esp-wifi`'s `EspNow::new()` registers `BROADCAST_ADDRESS` automatically during initialization.)
+- On the receiving side, any ESP32 listening on the same channel receives `FF:FF:FF:FF:FF:FF` broadcast frames without needing to register the transmitter's MAC address as a peer. (`esp-radio`'s `EspNow` registers `BROADCAST_ADDRESS` automatically during initialization.)

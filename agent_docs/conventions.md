@@ -30,6 +30,9 @@
 - **"Why" over "What":** When refactoring, preserve or improve comments explaining the rationale behind specific implementations.
 - **Human-Centricity:** Ensure cross-compilation examples, CLI usage, and architectural justifications are preserved.
 
+## Regulatory Compliance
+- **Default Country:** Target **France (`FR` / ANFR-ARCEP / IARU Region 1)** by default. Never assume a vendor/crate default country code is appropriate (e.g., `esp-radio` defaults to `"CN"`). Always configure the country explicitly (such as `CountryInfo::from(*b"FR")`) and verify channel/power limits against the actual binary/hardware regulatory table.
+
 ## Verification Mandate
 A task is only considered complete when:
 1. `cargo test --workspace` passes (or project-specific `make test`).

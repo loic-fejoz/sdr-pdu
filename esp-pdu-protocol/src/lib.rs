@@ -12,6 +12,13 @@ pub const MAX_ESPNOW_PDU_LEN: usize = 250;
 /// Maximum decoded KISS frame size (1 command byte + 250 PDU bytes, with headroom).
 pub const MAX_KISS_FRAME_LEN: usize = 256;
 
+/// Amateur radio Wi-Fi band selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioBand {
+    Band2G,
+    Band5G,
+}
+
 /// French 2.4 GHz Amateur Radio band limits (2400 - 2450 MHz).
 /// Wi-Fi channels 1..=6 (center 2412..=2437 MHz, 22 MHz BW -> 2401..=2448 MHz)
 /// stay strictly within 2400..=2450 MHz.
@@ -19,6 +26,24 @@ pub const AMATEUR_24GHZ_MIN_HZ: u64 = 2_400_000_000;
 pub const AMATEUR_24GHZ_MAX_HZ: u64 = 2_450_000_000;
 pub const MIN_AMATEUR_CHANNEL: u8 = 1;
 pub const MAX_AMATEUR_CHANNEL: u8 = 6;
+pub const DEFAULT_2G_CHANNEL: u8 = 1;
+
+/// French 6 cm (5.6 GHz) Amateur Radio band limits (5650 - 5850 MHz, ANFR / IARU Region 1).
+///
+/// The selectable channel list is intentionally narrowed to the universal non-DFS subset
+/// `[149, 153, 157, 161, 165]` (centers 5745..=5825 MHz, occupied 5735..=5835 MHz), which sits
+/// strictly inside the 6 cm amateur allocation across all three IARU regions and avoids:
+/// - Channels 132..=140: DFS channels adjacent to primary C-band weather radar (5600-5650 MHz)
+///   and overlapping Region 1 satellite uplink / narrowband segments (5650-5680 MHz); ESP32-C5
+///   does not implement active DFS radar detection (CAC / In-Service Monitoring).
+/// - Channel 144 (5710-5730 MHz): DFS channel that also straddles the 5725 MHz ETSI/FR boundary.
+/// - Channel 169 (5845 MHz): spills to 5855 MHz, outside the 5650-5850 MHz amateur allocation.
+pub const AMATEUR_5GHZ_MIN_HZ: u64 = 5_650_000_000;
+pub const AMATEUR_5GHZ_MAX_HZ: u64 = 5_850_000_000;
+pub const AMATEUR_5GHZ_MIN_SELECTABLE_HZ: u64 = 5_735_000_000;
+pub const AMATEUR_5GHZ_MAX_SELECTABLE_HZ: u64 = 5_835_000_000;
+pub const AMATEUR_5GHZ_CHANNELS: [u8; 5] = [149, 153, 157, 161, 165];
+pub const DEFAULT_5G_CHANNEL: u8 = 149;
 
 /// Minimum and maximum ESP32 Wi-Fi TX power in quarter-dBm units (2.0 dBm ..= 20.0 dBm).
 pub const MIN_TX_POWER_QDBM: u8 = 8;
@@ -134,14 +159,49 @@ impl PhyRate {
     pub fn is_long_range(self) -> bool {
         matches!(self, Self::RateLr512K | Self::RateLr250K)
     }
+
+    /// Returns true if this PHY rate is valid for the given radio band.
+    /// 802.11b DSSS/CCK and Espressif 802.11LR are 2.4 GHz only.
+    pub const fn is_valid_for_band(self, band: RadioBand) -> bool {
+        match band {
+            RadioBand::Band2G => true,
+            RadioBand::Band5G => matches!(
+                self,
+                Self::Rate6M
+                    | Self::Rate9M
+                    | Self::Rate12M
+                    | Self::Rate18M
+                    | Self::Rate24M
+                    | Self::Rate36M
+                    | Self::Rate48M
+                    | Self::Rate54M
+                    | Self::RateMcs0Lgi
+                    | Self::RateMcs1Lgi
+                    | Self::RateMcs2Lgi
+                    | Self::RateMcs3Lgi
+                    | Self::RateMcs4Lgi
+                    | Self::RateMcs5Lgi
+                    | Self::RateMcs6Lgi
+                    | Self::RateMcs7Lgi
+            ),
+        }
+    }
+
+    /// Default PHY rate for the given radio band (`1m` on 2.4 GHz, `6m` on 5.6 GHz).
+    pub const fn default_for_band(band: RadioBand) -> Self {
+        match band {
+            RadioBand::Band2G => Self::Rate1ML,
+            RadioBand::Band5G => Self::Rate6M,
+        }
+    }
 }
 
 /// Subcommands carried inside KISS `SetHardware (0x06)` frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareCommand {
-    /// Set Wi-Fi channel (1..=6 for French 2.4 GHz amateur band).
+    /// Set Wi-Fi channel (1..=6 for 2.4 GHz, or 149/153/157/161/165 non-DFS for 5.6 GHz).
     SetChannel(u8),
-    /// Set frequency in Hz (mapped to nearest channel in 1..=6).
+    /// Set frequency in Hz (mapped to nearest legal amateur channel in 2.4 GHz or 5.6 GHz).
     SetFrequencyHz(u64),
     /// Set TX power in quarter-dBm units (8..=80 => 2.0..=20.0 dBm).
     SetTxPowerQdbm(u8),
@@ -338,25 +398,55 @@ impl HardwareCommand {
     }
 }
 
-/// Convert a Wi-Fi channel (1..=6) to its center frequency in Hz.
+/// Returns true if `channel` is a legal French 2.4 GHz amateur Wi-Fi channel (1..=6).
+pub const fn is_amateur_2g_channel(channel: u8) -> bool {
+    channel >= MIN_AMATEUR_CHANNEL && channel <= MAX_AMATEUR_CHANNEL
+}
+
+/// Returns true if `channel` is a legal French 6 cm (5.6 GHz) amateur 20 MHz Wi-Fi channel.
+pub const fn is_amateur_5g_channel(channel: u8) -> bool {
+    let mut i = 0;
+    while i < AMATEUR_5GHZ_CHANNELS.len() {
+        if AMATEUR_5GHZ_CHANNELS[i] == channel {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Return the amateur radio band corresponding to `channel`, if valid.
+pub const fn channel_band(channel: u8) -> Option<RadioBand> {
+    if is_amateur_2g_channel(channel) {
+        Some(RadioBand::Band2G)
+    } else if is_amateur_5g_channel(channel) {
+        Some(RadioBand::Band5G)
+    } else {
+        None
+    }
+}
+
+/// Convert a legal 2.4 GHz or 5.6 GHz Wi-Fi channel to its center frequency in Hz.
 pub const fn channel_to_freq_hz(channel: u8) -> Option<u64> {
-    if channel >= MIN_AMATEUR_CHANNEL && channel <= MAX_AMATEUR_CHANNEL {
+    if is_amateur_2g_channel(channel) {
         Some(2_407_000_000 + (channel as u64) * 5_000_000)
+    } else if is_amateur_5g_channel(channel) {
+        Some(5_000_000_000 + (channel as u64) * 5_000_000)
     } else {
         None
     }
 }
 
 /// Map a frequency in Hz to the nearest legal French 2.4 GHz amateur Wi-Fi channel (1..=6).
-/// Returns `None` if the frequency is outside 2400..=2450 MHz or if the resulting channel
-/// would exceed channel 6 (2437 MHz center, 2448 MHz upper edge).
-pub fn freq_hz_to_amateur_channel(freq_hz: u64) -> Option<u8> {
+/// Returns `None` if the frequency is outside `2400..=2450 MHz` or `>= 2439.5 MHz` (where the
+/// nearest 22 MHz Wi-Fi channel would be ch 7, spilling above 2450 MHz).
+pub fn freq_hz_to_amateur_2g_channel(freq_hz: u64) -> Option<u8> {
     if !(AMATEUR_24GHZ_MIN_HZ..=AMATEUR_24GHZ_MAX_HZ).contains(&freq_hz) {
         return None;
     }
     // Channel 1 = 2412 MHz, Channel 6 = 2437 MHz.
-    // Reject frequencies whose 22 MHz Wi-Fi channel would spill above 2450 MHz (i.e. > 2439.5 MHz -> Ch 7).
-    if freq_hz > 2_439_500_000 {
+    // Reject frequencies >= 2439.5 MHz (midpoint between ch 6 and ch 7, which spills > 2450 MHz).
+    if freq_hz >= 2_439_500_000 {
         return None;
     }
     if freq_hz <= 2_412_000_000 {
@@ -364,11 +454,39 @@ pub fn freq_hz_to_amateur_channel(freq_hz: u64) -> Option<u8> {
     }
     let offset_mhz = (freq_hz - 2_407_000_000 + 2_500_000) / 5_000_000;
     let ch = offset_mhz as u8;
-    if (MIN_AMATEUR_CHANNEL..=MAX_AMATEUR_CHANNEL).contains(&ch) {
+    if is_amateur_2g_channel(ch) {
         Some(ch)
     } else {
         None
     }
+}
+
+/// Map a frequency in Hz to the nearest legal non-DFS 6 cm (5.6 GHz) amateur Wi-Fi channel.
+/// Returns `None` if outside `5735..=5835 MHz` (channels 149..=165 occupy `5735..=5835 MHz`;
+/// lower frequencies map to excluded DFS channels 132..=144, and higher frequencies spill past
+/// 5850 MHz or map to excluded channel 169).
+pub fn freq_hz_to_amateur_5g_channel(freq_hz: u64) -> Option<u8> {
+    if !(AMATEUR_5GHZ_MIN_SELECTABLE_HZ..=AMATEUR_5GHZ_MAX_SELECTABLE_HZ).contains(&freq_hz) {
+        return None;
+    }
+    let mut best_ch = AMATEUR_5GHZ_CHANNELS[0];
+    let mut best_dist = u64::MAX;
+    for ch in AMATEUR_5GHZ_CHANNELS {
+        if let Some(center) = channel_to_freq_hz(ch) {
+            let dist = freq_hz.abs_diff(center);
+            if dist < best_dist {
+                best_dist = dist;
+                best_ch = ch;
+            }
+        }
+    }
+    Some(best_ch)
+}
+
+/// Map a frequency in Hz to the nearest legal amateur Wi-Fi channel
+/// in either the 2.4 GHz band (`1..=6`) or the non-DFS 5.6 GHz band (`149..=165`).
+pub fn freq_hz_to_amateur_channel(freq_hz: u64) -> Option<u8> {
+    freq_hz_to_amateur_2g_channel(freq_hz).or_else(|| freq_hz_to_amateur_5g_channel(freq_hz))
 }
 
 /// Encode a raw KISS frame (command byte + payload) with FEND/FESC escaping into `out`.
@@ -500,11 +618,95 @@ mod tests {
         assert_eq!(channel_to_freq_hz(6), Some(2_437_000_000));
         assert_eq!(channel_to_freq_hz(0), None);
         assert_eq!(channel_to_freq_hz(7), None);
+        assert_eq!(channel_band(1), Some(RadioBand::Band2G));
+        assert_eq!(channel_band(6), Some(RadioBand::Band2G));
 
+        assert_eq!(freq_hz_to_amateur_channel(2_400_000_000), Some(1));
         assert_eq!(freq_hz_to_amateur_channel(2_412_000_000), Some(1));
+        assert_eq!(freq_hz_to_amateur_channel(2_414_500_000), Some(2));
         assert_eq!(freq_hz_to_amateur_channel(2_437_000_000), Some(6));
+        assert_eq!(freq_hz_to_amateur_channel(2_439_499_999), Some(6));
+        assert_eq!(freq_hz_to_amateur_channel(2_439_500_000), None); // Ch 7 boundary
         assert_eq!(freq_hz_to_amateur_channel(2_442_000_000), None); // Ch 7 spills > 2450 MHz
         assert_eq!(freq_hz_to_amateur_channel(144_000_000), None);
+
+        // 5.6 GHz (6 cm) universal non-DFS amateur subset
+        let expected_5g = [
+            (149, 5_745_000_000),
+            (153, 5_765_000_000),
+            (157, 5_785_000_000),
+            (161, 5_805_000_000),
+            (165, 5_825_000_000),
+        ];
+        for (ch, hz) in expected_5g {
+            assert!(is_amateur_5g_channel(ch));
+            assert!(!is_amateur_2g_channel(ch));
+            assert_eq!(channel_band(ch), Some(RadioBand::Band5G));
+            assert_eq!(channel_to_freq_hz(ch), Some(hz));
+            assert_eq!(freq_hz_to_amateur_5g_channel(hz), Some(ch));
+            assert_eq!(freq_hz_to_amateur_channel(hz), Some(ch));
+        }
+
+        // Band edges and nearest mapping
+        assert_eq!(freq_hz_to_amateur_5g_channel(5_735_000_000), Some(149));
+        assert_eq!(freq_hz_to_amateur_5g_channel(5_755_000_000), Some(149));
+        assert_eq!(freq_hz_to_amateur_5g_channel(5_756_000_000), Some(153));
+        assert_eq!(freq_hz_to_amateur_5g_channel(5_815_000_000), Some(161));
+        assert_eq!(freq_hz_to_amateur_5g_channel(5_816_000_000), Some(165));
+        assert_eq!(freq_hz_to_amateur_5g_channel(5_835_000_000), Some(165));
+
+        // Rejected out-of-band and excluded DFS 5 GHz channels and frequencies
+        for bad_ch in [
+            36, 40, 100, 128, 131, 132, 133, 136, 140, 144, 145, 169, 173, 177,
+        ] {
+            assert!(!is_amateur_5g_channel(bad_ch));
+            assert_eq!(channel_to_freq_hz(bad_ch), None);
+            assert_eq!(channel_band(bad_ch), None);
+        }
+        for bad_hz in [
+            5_649_999_999,
+            5_660_000_000,
+            5_680_000_000,
+            5_720_000_000,
+            5_734_999_999,
+            5_835_000_001,
+            5_840_000_000,
+            5_845_000_000,
+            5_855_000_000,
+        ] {
+            assert_eq!(freq_hz_to_amateur_5g_channel(bad_hz), None);
+            assert_eq!(freq_hz_to_amateur_channel(bad_hz), None);
+        }
+        assert_eq!(freq_hz_to_amateur_2g_channel(5_745_000_000), None);
+        assert_eq!(freq_hz_to_amateur_5g_channel(2_412_000_000), None);
+    }
+
+    #[test]
+    fn test_phy_rate_band_validation() {
+        assert_eq!(
+            PhyRate::default_for_band(RadioBand::Band2G),
+            PhyRate::Rate1ML
+        );
+        assert_eq!(
+            PhyRate::default_for_band(RadioBand::Band5G),
+            PhyRate::Rate6M
+        );
+
+        assert!(PhyRate::Rate1ML.is_valid_for_band(RadioBand::Band2G));
+        assert!(PhyRate::RateLr512K.is_valid_for_band(RadioBand::Band2G));
+        assert!(PhyRate::Rate6M.is_valid_for_band(RadioBand::Band2G));
+        assert!(PhyRate::RateMcs0Lgi.is_valid_for_band(RadioBand::Band2G));
+
+        assert!(!PhyRate::Rate1ML.is_valid_for_band(RadioBand::Band5G));
+        assert!(!PhyRate::Rate2ML.is_valid_for_band(RadioBand::Band5G));
+        assert!(!PhyRate::Rate5_5ML.is_valid_for_band(RadioBand::Band5G));
+        assert!(!PhyRate::Rate11ML.is_valid_for_band(RadioBand::Band5G));
+        assert!(!PhyRate::RateLr512K.is_valid_for_band(RadioBand::Band5G));
+        assert!(!PhyRate::RateLr250K.is_valid_for_band(RadioBand::Band5G));
+        assert!(PhyRate::Rate6M.is_valid_for_band(RadioBand::Band5G));
+        assert!(PhyRate::Rate54M.is_valid_for_band(RadioBand::Band5G));
+        assert!(PhyRate::RateMcs0Lgi.is_valid_for_band(RadioBand::Band5G));
+        assert!(PhyRate::RateMcs7Lgi.is_valid_for_band(RadioBand::Band5G));
     }
 
     #[test]
@@ -589,5 +791,79 @@ mod tests {
         assert_eq!(KissCommand::from_type_byte(0x0F), None);
         assert_eq!(KissCommand::from_type_byte(0x10), None);
         assert_eq!(KissCommand::from_type_byte(0x26), None);
+    }
+
+    #[test]
+    fn test_kiss_decoder_edge_cases_and_encode_bounds() {
+        // Exact fit vs 1 byte short
+        let input = [0x00, 0x01, FEND];
+        let mut exact = [0u8; 6];
+        assert_eq!(encode_kiss_frame(&input, &mut exact), Some(6));
+        let mut short = [0u8; 5];
+        assert_eq!(encode_kiss_frame(&input, &mut short), None);
+
+        // Consecutive frames separated by a single FEND
+        let mut stream = [0u8; 16];
+        stream[0] = FEND;
+        stream[1] = 0x00;
+        stream[2] = b'A';
+        stream[3] = FEND;
+        stream[4] = 0x00;
+        stream[5] = b'B';
+        stream[6] = FEND;
+        let mut dec = KissStreamDecoder::<4>::new();
+        let mut frames = [0u8; 2];
+        let mut count = 0;
+        for &b in &stream[..7] {
+            if let Some(f) = dec.push_byte(b) {
+                frames[count] = f[1];
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+        assert_eq!(frames, [b'A', b'B']);
+
+        // Overflow drops frame and recovers cleanly at next FEND
+        let mut ovf = KissStreamDecoder::<2>::new();
+        assert!(ovf.push_byte(FEND).is_none());
+        assert!(ovf.push_byte(0x00).is_none());
+        assert!(ovf.push_byte(0x01).is_none());
+        assert!(ovf.push_byte(0x02).is_none());
+        assert!(ovf.push_byte(FEND).is_none()); // dropped oversized frame
+        assert!(ovf.push_byte(0x00).is_none());
+        assert!(ovf.push_byte(0x42).is_none());
+        assert_eq!(ovf.push_byte(FEND), Some(&[0x00, 0x42][..]));
+
+        // Truncated HardwareCommand and legacy 13-byte Status decode
+        assert!(HardwareCommand::decode(&[]).is_none());
+        assert!(HardwareCommand::decode(&[HardwareCommand::SUB_SET_CHANNEL]).is_none());
+        assert!(HardwareCommand::decode(&[HardwareCommand::SUB_SET_FREQ_HZ, 0, 1]).is_none());
+        let legacy_status = [
+            HardwareCommand::SUB_STATUS_RESP,
+            1,
+            80,
+            PhyRate::Rate1ML as u8,
+            0,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            4,
+            (-42i8) as u8,
+        ];
+        assert_eq!(
+            HardwareCommand::decode(&legacy_status),
+            Some(HardwareCommand::Status {
+                channel: 1,
+                tx_power_qdbm: 80,
+                phy_rate: PhyRate::Rate1ML,
+                rx_count: 3,
+                tx_count: 4,
+                last_rssi: -42,
+                last_src_mac: [0u8; 6],
+            })
+        );
     }
 }

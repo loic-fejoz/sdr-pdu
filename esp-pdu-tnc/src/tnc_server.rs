@@ -1,3 +1,4 @@
+use anyhow::Context;
 use bytes::BytesMut;
 use esp_pdu_protocol::{
     HardwareCommand, KissCommand, MAX_ESPNOW_PDU_LEN, channel_to_freq_hz,
@@ -7,26 +8,38 @@ use futures::{SinkExt, StreamExt};
 use sdr_pdu_utils::kiss::{KissDecoder, KissEncoder};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::accept_async;
-use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::accept_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
 use tracing::{error, info, warn};
+
+const WS_MAX_MESSAGE_SIZE: usize = 64 * 1024;
+
+/// Tagged outbound message sent to the serial manager so periodic callsign
+/// beacons never re-arm the TX activity flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TncTxMsg {
+    ClientFrame(Vec<u8>),
+    BeaconFrame(Vec<u8>),
+}
 
 /// Bidirectional TCP KISS server.
 /// Forwards incoming KISS frames (data and hardware/timing commands) from TCP clients to the TNC,
 /// and broadcasts received KISS frames from the TNC to all connected TCP clients.
 pub struct TncKissServer {
-    to_tnc: mpsc::Sender<Vec<u8>>,
+    to_tnc: mpsc::Sender<TncTxMsg>,
     from_tnc: broadcast::Sender<Vec<u8>>,
 }
 
 impl TncKissServer {
-    pub fn new(to_tnc: mpsc::Sender<Vec<u8>>, from_tnc: broadcast::Sender<Vec<u8>>) -> Self {
+    pub fn new(to_tnc: mpsc::Sender<TncTxMsg>, from_tnc: broadcast::Sender<Vec<u8>>) -> Self {
         Self { to_tnc, from_tnc }
     }
 
     pub async fn run(&self, addr: &str) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind KISS server on {}", addr))?;
         info!("KISS server listening on {}", addr);
         self.run_on_listener(listener).await
     }
@@ -87,17 +100,19 @@ impl TncKissServer {
 
 /// Bidirectional WebSocket KISS server.
 pub struct TncKissWsServer {
-    to_tnc: mpsc::Sender<Vec<u8>>,
+    to_tnc: mpsc::Sender<TncTxMsg>,
     from_tnc: broadcast::Sender<Vec<u8>>,
 }
 
 impl TncKissWsServer {
-    pub fn new(to_tnc: mpsc::Sender<Vec<u8>>, from_tnc: broadcast::Sender<Vec<u8>>) -> Self {
+    pub fn new(to_tnc: mpsc::Sender<TncTxMsg>, from_tnc: broadcast::Sender<Vec<u8>>) -> Self {
         Self { to_tnc, from_tnc }
     }
 
     pub async fn run(&self, addr: &str) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind KISS WebSocket server on {}", addr))?;
         info!("KISS WebSocket server listening on ws://{}", addr);
         self.run_on_listener(listener).await
     }
@@ -116,7 +131,10 @@ impl TncKissWsServer {
             let mut rx_sub = self.from_tnc.subscribe();
 
             tokio::spawn(async move {
-                let ws_stream = match accept_async(socket).await {
+                let ws_cfg = WebSocketConfig::default()
+                    .max_message_size(Some(WS_MAX_MESSAGE_SIZE))
+                    .max_frame_size(Some(WS_MAX_MESSAGE_SIZE));
+                let ws_stream = match accept_async_with_config(socket, Some(ws_cfg)).await {
                     Ok(ws) => ws,
                     Err(e) => {
                         error!("WebSocket handshake error with {}: {}", peer, e);
@@ -127,6 +145,7 @@ impl TncKissWsServer {
 
                 let (mut ws_write, mut ws_read) = ws_stream.split();
                 let mut buf = BytesMut::new();
+                let mut out = BytesMut::new();
                 let mut decoder = KissDecoder;
                 let mut encoder = KissEncoder;
 
@@ -166,9 +185,9 @@ impl TncKissWsServer {
                             let Some(frame) = rx_res else {
                                 return;
                             };
-                            let mut out = BytesMut::new();
+                            out.clear();
                             if encoder.encode(frame, &mut out).is_ok()
-                                && ws_write.send(Message::Binary(out.freeze())).await.is_err()
+                                && ws_write.send(Message::Binary(out.split().freeze())).await.is_err()
                             {
                                 return;
                             }
@@ -196,7 +215,7 @@ async fn recv_broadcast_frame(
     }
 }
 
-async fn forward_client_frame(frame: Vec<u8>, to_tnc: &mpsc::Sender<Vec<u8>>) -> bool {
+async fn forward_client_frame(frame: Vec<u8>, to_tnc: &mpsc::Sender<TncTxMsg>) -> bool {
     if frame.is_empty() {
         return true;
     }
@@ -233,6 +252,10 @@ async fn forward_client_frame(frame: Vec<u8>, to_tnc: &mpsc::Sender<Vec<u8>>) ->
                 warn!("Dropping unsupported KISS SetUartBaud({})", baud);
                 return true;
             }
+            Some(HardwareCommand::Status { .. } | HardwareCommand::PeerMac(_)) => {
+                warn!("Dropping firmware-to-host KISS SetHardware response frame from client");
+                return true;
+            }
             None => {
                 warn!("Dropping malformed KISS SetHardware frame");
                 return true;
@@ -241,7 +264,7 @@ async fn forward_client_frame(frame: Vec<u8>, to_tnc: &mpsc::Sender<Vec<u8>>) ->
         }
     }
 
-    if let Err(e) = to_tnc.send(frame).await {
+    if let Err(e) = to_tnc.send(TncTxMsg::ClientFrame(frame)).await {
         error!("Failed to forward KISS frame to serial task: {}", e);
         return false;
     }
@@ -257,22 +280,25 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let frames = vec![
-            vec![0x00, 0x41, 0x42],                               // DataFrame
-            vec![0x01, 20],                                       // TxDelay
-            vec![0x02, 63],                                       // Persistence
-            vec![0x03, 10],                                       // SlotTime
-            vec![0x04, 5],                                        // TxTail
-            vec![0x05, 1],                                        // FullDuplex
-            vec![0x06, 0x01, 3],                                  // SetHardware: SetChannel
-            vec![0x06, 0x05],                                     // SetHardware: GetStatus
-            vec![0x06, 0x08],                                     // SetHardware: GetPeerMac
+            vec![0x00, 0x41, 0x42],                                           // DataFrame
+            vec![0x01, 20],                                                   // TxDelay
+            vec![0x02, 63],                                                   // Persistence
+            vec![0x03, 10],                                                   // SlotTime
+            vec![0x04, 5],                                                    // TxTail
+            vec![0x05, 1],                                                    // FullDuplex
+            vec![0x06, 0x01, 3],   // SetHardware: SetChannel (2.4 GHz)
+            vec![0x06, 0x01, 153], // SetHardware: SetChannel (5.6 GHz)
+            vec![0x06, 0x01, 149], // SetHardware: SetChannel (5.6 GHz)
+            vec![0x06, 0x02, 0x00, 0x00, 0x00, 0x01, 0x57, 0x9E, 0x8F, 0x80], // SetFrequencyHz(5_765_000_000)
+            vec![0x06, 0x05], // SetHardware: GetStatus
+            vec![0x06, 0x08], // SetHardware: GetPeerMac
             vec![0x06, 0x07, 0x48, 0x27, 0xE2, 0xE4, 0x74, 0x2C], // SetHardware: SetPeerMac
-            vec![0xFF],                                           // Return
+            vec![0xFF],       // Return
         ];
 
         for frame in &frames {
             assert!(forward_client_frame(frame.clone(), &tx).await);
-            assert_eq!(rx.recv().await.as_ref(), Some(frame));
+            assert_eq!(rx.recv().await, Some(TncTxMsg::ClientFrame(frame.clone())));
         }
 
         // Empty or oversized (>250B) DataFrames and malformed/out-of-band SetHardware frames must be dropped
@@ -280,6 +306,20 @@ mod tests {
         assert!(forward_client_frame(vec![0x00; MAX_ESPNOW_PDU_LEN + 2], &tx).await);
         assert!(forward_client_frame(vec![0x06], &tx).await);
         assert!(forward_client_frame(vec![0x06, 0x01, 11], &tx).await);
+        assert!(forward_client_frame(vec![0x06, 0x01, 36], &tx).await);
+        assert!(forward_client_frame(vec![0x06, 0x01, 132], &tx).await);
+        assert!(forward_client_frame(vec![0x06, 0x01, 136], &tx).await);
+        assert!(forward_client_frame(vec![0x06, 0x01, 140], &tx).await);
+        assert!(forward_client_frame(vec![0x06, 0x01, 144], &tx).await);
+        assert!(forward_client_frame(vec![0x06, 0x01, 169], &tx).await);
+        assert!(
+            forward_client_frame(
+                vec![0x06, 0x02, 0x00, 0x00, 0x00, 0x01, 0x52, 0x8D, 0xEC, 0x00],
+                &tx
+            )
+            .await
+        ); // SetFrequencyHz(5_680_000_000)
+        assert!(forward_client_frame(vec![0x06, 0x88, 0, 1, 2, 3, 4, 5], &tx).await);
         assert!(forward_client_frame(vec![0x06, 0x09, 0x00, 0x00, 0x30, 0x39], &tx).await);
         assert!(rx.try_recv().is_err());
     }
@@ -304,8 +344,8 @@ mod tests {
         let tx_hw = vec![0x06, 0x01, 0x03];
         client_tx.send(tx_data.clone()).await.unwrap();
         client_tx.send(tx_hw.clone()).await.unwrap();
-        assert_eq!(to_tnc_rx.recv().await.as_ref(), Some(&tx_data));
-        assert_eq!(to_tnc_rx.recv().await.as_ref(), Some(&tx_hw));
+        assert_eq!(to_tnc_rx.recv().await, Some(TncTxMsg::ClientFrame(tx_data)));
+        assert_eq!(to_tnc_rx.recv().await, Some(TncTxMsg::ClientFrame(tx_hw)));
 
         // TNC -> Client: Status + DataFrame
         let rx_status = vec![0x06, 0x85, 3, 80, 0x00, 0, 0, 0, 1, 0, 0, 0, 1, 0xDE];
@@ -344,8 +384,8 @@ mod tests {
         encoder.encode(tx_hw.clone(), &mut buf).unwrap();
         ws_tx.send(Message::Binary(buf.freeze())).await.unwrap();
 
-        assert_eq!(to_tnc_rx.recv().await.as_ref(), Some(&tx_data));
-        assert_eq!(to_tnc_rx.recv().await.as_ref(), Some(&tx_hw));
+        assert_eq!(to_tnc_rx.recv().await, Some(TncTxMsg::ClientFrame(tx_data)));
+        assert_eq!(to_tnc_rx.recv().await, Some(TncTxMsg::ClientFrame(tx_hw)));
 
         // TNC -> Client over WebSocket: Status + DataFrame
         let rx_status = vec![0x06, 0x85, 1, 80, 0x00, 0, 0, 0, 1, 0, 0, 0, 1, 0xE0];
