@@ -1,7 +1,11 @@
 const versionSelect = document.getElementById("version-select");
+const variantRow = document.getElementById("variant-row");
+const variantSelect = document.getElementById("variant-select");
 const versionMeta = document.getElementById("version-meta");
 const flashStatus = document.getElementById("flash-status");
 const installButton = document.getElementById("install-button");
+
+let activeVariants = [];
 
 function showStatus(message, isWarn = false) {
   flashStatus.textContent = message;
@@ -36,7 +40,24 @@ function renderMeta(entry) {
 }
 
 function selectVersion(entry) {
-  installButton.setAttribute("manifest", entry.manifest);
+  const variants = Array.isArray(entry.variants) ? entry.variants : [];
+  activeVariants = variants;
+  variantSelect.textContent = "";
+
+  if (variants.length > 0) {
+    variants.forEach((variant, index) => {
+      const option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = variant.label;
+      variantSelect.appendChild(option);
+    });
+    variantRow.hidden = false;
+    installButton.setAttribute("manifest", variants[0].manifest);
+  } else {
+    variantRow.hidden = true;
+    installButton.setAttribute("manifest", entry.manifest);
+  }
+
   installButton.hidden = false;
   renderMeta(entry);
 }
@@ -58,6 +79,7 @@ async function init() {
       option.textContent = "No releases available";
       versionSelect.appendChild(option);
       versionSelect.disabled = true;
+      variantRow.hidden = true;
       installButton.hidden = true;
       showStatus("No tagged firmware release (v*) has been published yet.");
       return;
@@ -80,12 +102,21 @@ async function init() {
         selectVersion(chosen);
       }
     });
+
+    variantSelect.addEventListener("change", () => {
+      const idx = Number(variantSelect.value);
+      const chosen = activeVariants[idx];
+      if (chosen) {
+        installButton.setAttribute("manifest", chosen.manifest);
+      }
+    });
   } catch (err) {
     versionSelect.textContent = "";
     const option = document.createElement("option");
     option.textContent = "Unavailable";
     versionSelect.appendChild(option);
     versionSelect.disabled = true;
+    variantRow.hidden = true;
     installButton.hidden = true;
     showStatus(`Unable to load firmware list (${err.message}).`, true);
   }

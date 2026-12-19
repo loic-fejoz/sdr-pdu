@@ -59,6 +59,8 @@ This installs/checks:
 
 ## 4. Build & Flash by Use Case
 
+> **Tip:** To flash prebuilt firmware directly from your browser (via Web Serial) without installing the Rust toolchain, visit **[https://w.fejoz.net/sdr-pdu/](https://w.fejoz.net/sdr-pdu/)**.
+
 Run these commands from `esp-pdu-firmware/`:
 
 ### A. ESP32-C5 — 5.6 GHz (6 cm band) + Concurrent BLE KISS

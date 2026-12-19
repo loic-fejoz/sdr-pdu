@@ -2,9 +2,10 @@
 """Assemble the static GitHub Pages site for sdr-pdu.
 
 Copies static assets from --site-dir into --out-dir, fetches tagged v*
-releases from GitHub Releases API, downloads merged ESP32/ESP32-S3 firmware
-binaries so esp-web-tools can flash them same-origin without CORS issues, and
-generates per-version manifest.json files plus firmware/versions.json.
+releases from GitHub Releases API, downloads merged ESP32 / ESP32-S3 / ESP32-C5
+firmware binaries so esp-web-tools can flash them same-origin without CORS
+issues, and generates per-version (and per-ESP32-C5-variant) manifest.json files
+plus firmware/versions.json.
 """
 
 from __future__ import annotations
@@ -20,9 +21,33 @@ import urllib.request
 from pathlib import Path
 
 # Deterministic order for esp-web-tools manifest builds
-FIRMWARE_ASSETS: list[tuple[str, str]] = [
+BASE_FIRMWARE_ASSETS: list[tuple[str, str]] = [
     ("esp-pdu-firmware-esp32.bin", "ESP32"),
     ("esp-pdu-firmware-esp32s3.bin", "ESP32-S3"),
+]
+
+# ESP32-C5 variants (default first), matching .github/workflows/ci.yml artifact names
+ESP32C5_VARIANTS: list[tuple[str, str, str]] = [
+    (
+        "5g-ble",
+        "esp-pdu-firmware-esp32c5-5g-ble.bin",
+        "5.6 GHz (ch 149-165) + BLE KISS (Mobilinkd & NUS)",
+    ),
+    (
+        "5g",
+        "esp-pdu-firmware-esp32c5-5g.bin",
+        "5.6 GHz (ch 149-165, USB KISS only)",
+    ),
+    (
+        "2g-ble",
+        "esp-pdu-firmware-esp32c5-2g-ble.bin",
+        "2.4 GHz (ch 1-6) + BLE KISS (Mobilinkd & NUS)",
+    ),
+    (
+        "2g",
+        "esp-pdu-firmware-esp32c5-2g.bin",
+        "2.4 GHz (ch 1-6, USB KISS only)",
+    ),
 ]
 
 
@@ -111,24 +136,30 @@ def build_site(
                 if isinstance(a, dict) and a.get("name")
             }
 
-            matched: list[tuple[str, str, str]] = []
-            for asset_name, chip_family in FIRMWARE_ASSETS:
+            matched_base: list[tuple[str, str, str]] = []
+            for asset_name, chip_family in BASE_FIRMWARE_ASSETS:
                 asset = assets_by_name.get(asset_name)
                 if asset and asset.get("browser_download_url"):
-                    matched.append((asset_name, chip_family, asset["browser_download_url"]))
+                    matched_base.append((asset_name, chip_family, asset["browser_download_url"]))
 
-            if not matched:
+            matched_c5: list[tuple[str, str, str, str]] = []
+            for variant_id, asset_name, label in ESP32C5_VARIANTS:
+                asset = assets_by_name.get(asset_name)
+                if asset and asset.get("browser_download_url"):
+                    matched_c5.append((variant_id, asset_name, label, asset["browser_download_url"]))
+
+            if not matched_base and not matched_c5:
                 continue
 
             tag_dir = firmware_dir / tag
             tag_dir.mkdir(parents=True, exist_ok=True)
 
-            builds = []
+            base_builds = []
             chips = []
-            for asset_name, chip_family, download_url in matched:
+            for asset_name, chip_family, download_url in matched_base:
                 print(f"Downloading {tag}/{asset_name}...")
                 download_file(download_url, tag_dir / asset_name)
-                builds.append(
+                base_builds.append(
                     {
                         "chipFamily": chip_family,
                         # ci.yml uses `espflash save-image --merge`, so offset is 0.
@@ -137,16 +168,55 @@ def build_site(
                 )
                 chips.append(chip_family)
 
-            manifest = {
-                "name": "esp-pdu-firmware",
-                "version": tag,
-                "new_install_prompt_erase": True,
-                "builds": builds,
-            }
-            (tag_dir / "manifest.json").write_text(
-                json.dumps(manifest, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            variants: list[dict[str, str]] = []
+            if not matched_c5:
+                manifest = {
+                    "name": "esp-pdu-firmware",
+                    "version": tag,
+                    "new_install_prompt_erase": True,
+                    "builds": base_builds,
+                }
+                (tag_dir / "manifest.json").write_text(
+                    json.dumps(manifest, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            else:
+                default_manifest: dict | None = None
+                for variant_id, asset_name, label, download_url in matched_c5:
+                    print(f"Downloading {tag}/{asset_name}...")
+                    download_file(download_url, tag_dir / asset_name)
+                    variant_manifest = {
+                        "name": "esp-pdu-firmware",
+                        "version": tag,
+                        "new_install_prompt_erase": True,
+                        "builds": base_builds
+                        + [
+                            {
+                                "chipFamily": "ESP32-C5",
+                                # ci.yml uses `espflash save-image --merge`, so offset is 0.
+                                "parts": [{"path": asset_name, "offset": 0}],
+                            }
+                        ],
+                    }
+                    manifest_name = f"manifest-{variant_id}.json"
+                    (tag_dir / manifest_name).write_text(
+                        json.dumps(variant_manifest, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    if default_manifest is None:
+                        default_manifest = variant_manifest
+                    variants.append(
+                        {
+                            "id": variant_id,
+                            "label": label,
+                            "manifest": f"./firmware/{tag}/{manifest_name}",
+                        }
+                    )
+                (tag_dir / "manifest.json").write_text(
+                    json.dumps(default_manifest, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                chips.append("ESP32-C5")
 
             versions.append(
                 {
@@ -156,6 +226,7 @@ def build_site(
                     "html_url": release.get("html_url") or "",
                     "manifest": f"./firmware/{tag}/manifest.json",
                     "chips": chips,
+                    "variants": variants,
                 }
             )
 

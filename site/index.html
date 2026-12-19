@@ -7,7 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>sdr-pdu — Software Defined Radio PDU Tools</title>
-  <meta name="description" content="Minimalist utilities for sending and receiving Protocol Data Units (PDUs) over SDRs and ESP32 ESP-NOW TNCs.">
+  <meta name="description" content="Minimalist utilities for sending and receiving Protocol Data Units (PDUs) over SDRs and ESP32/ESP32-S3/ESP32-C5 ESP-NOW TNCs (2.4 GHz, 5.6 GHz, and BLE KISS).">
   <link rel="stylesheet" href="./css/main.css">
 </head>
 
@@ -26,8 +26,9 @@
     <h1>Downloads</h1>
     <p>
       <strong>sdr-pdu</strong> is a collection of Rust utilities for sending and receiving raw
-      Protocol Data Units (PDUs) over SDRs and 2.4&nbsp;GHz ESP-NOW transceivers for amateur radio
-      and satellite operations.
+      Protocol Data Units (PDUs) over SDRs and 2.4&nbsp;GHz / 5.6&nbsp;GHz ESP-NOW transceivers
+      (with optional Bluetooth LE KISS compatible with Mobilinkd and Nordic UART Service clients)
+      for amateur radio and satellite operations.
     </p>
 
     <div class="actions">
@@ -50,8 +51,19 @@
         <span class="tool-platforms">Prebuilt binary: linux-armhf</span>
       </li>
       <li>
-        <strong>esp-pdu-tnc</strong> — Host TCP/WebSocket KISS + CAT server bridging to ESP32 / ESP32-S3 ESP-NOW TNCs
-        (paired with <code>esp-pdu-firmware</code>, available in the <a href="./flash.html">ESP32 Web Flasher</a>).
+        <strong>esp-pdu-firmware</strong> — ESP32, ESP32-S3, and ESP32-C5 firmware for unencrypted
+        ESP-NOW KISS operation on 2.4&nbsp;GHz (ch&nbsp;1–6) and 5.6&nbsp;GHz non-DFS
+        (ch&nbsp;149–165, France <code>FR</code> regulatory default). ESP32-C5 builds support
+        concurrent Bluetooth LE KISS compatible with <strong>Mobilinkd</strong> and Nordic UART
+        Service (NUS).
+        <span class="tool-platforms">
+          <a href="./flash.html">Flash online via Web Serial</a> &middot;
+          <a href="https://github.com/loic-fejoz/sdr-pdu/tree/main/esp-pdu-firmware">Source &amp; build guide</a>
+        </span>
+      </li>
+      <li>
+        <strong>esp-pdu-tnc</strong> — Host TCP/WebSocket KISS + CAT server bridging to ESP32,
+        ESP32-S3, and ESP32-C5 ESP-NOW TNCs over USB serial (2.4&nbsp;GHz and 5.6&nbsp;GHz).
         <span class="tool-platforms">Prebuilt binaries: linux-amd64, linux-arm64, windows-amd64, macos-universal</span>
       </li>
       <li>
